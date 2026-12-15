@@ -4,25 +4,25 @@ env:
     value: "databricks"
   - name: MLFLOW_EXPERIMENT_ID
     valueFrom: "experiment"
-  - name: OG_WAREHOUSE_ID
+  - name: GAS_WAREHOUSE_ID
     valueFrom: "sql-warehouse"
-  - name: OG_GENIE_SPACE_ID
+  - name: GAS_GENIE_SPACE_ID
     valueFrom: "genie-space"
-  - name: OG_CATALOG
+  - name: GAS_CATALOG
     value: "YOUR_CATALOG"
-  - name: OG_SCHEMA
-    value: "og_permit_desk"
+  - name: GAS_SCHEMA
+    value: "gas_leak_triage"
   # Lakebase memory (the 'postgres' app resource gives the app's service principal a Postgres role on this branch)
-  - name: OG_LAKEBASE_PROJECT
-    value: "og-permit-desk-memory"
-  - name: OG_LAKEBASE_BRANCH
+  - name: GAS_LAKEBASE_PROJECT
+    value: "gas-leak-triage-memory"
+  - name: GAS_LAKEBASE_BRANCH
     value: "production"
-  - name: OG_MEMORY_SCHEMA
+  - name: GAS_MEMORY_SCHEMA
     value: "agent_memory"
   - name: MLFLOW_DISABLE_AGENT_HINT
     value: "1"
   # Privacy controls
-  - name: OG_CONVERSATION_TTL_DAYS      # conversations are deleted after this many days without activity (0 = keep)
+  - name: GAS_CONVERSATION_TTL_DAYS      # conversations are deleted after this many days without activity (0 = keep)
     value: "90"
-  - name: OG_TRACE_REDACTION            # emails = mask e-mail addresses in traces; content = also hide all message text; off
+  - name: GAS_TRACE_REDACTION            # emails = mask e-mail addresses in traces; content = also hide all message text; off
     value: "emails"

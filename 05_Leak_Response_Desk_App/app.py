@@ -1,8 +1,8 @@
-"""Permit Risk Desk - a chat app (Streamlit, Databricks Apps) for the Permit-to-Work Risk Agent, with Lakebase memory.
+"""Leak Response Desk - a chat app (Streamlit, Databricks Apps) for the Gas Leak Triage Agent, with Lakebase memory.
 
-Meridian Basin Energy is fictional and all data is synthetic.
-Chat with the agent: mention a permit ID to get a structured review, ask anything else in plain language.
-Every conversation is stored in Lakebase (reopen it from the sidebar), and the agent remembers site lessons and your preferences.
+Northfield Gas is a fictional gas distribution utility and all data is synthetic.
+Chat with the agent: mention a leak report ID to get a structured triage, ask anything else in plain language.
+Every conversation is stored in Lakebase (reopen it from the sidebar), and the agent remembers district lessons and your preferences.
 """
 import json
 import os
@@ -14,9 +14,9 @@ import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from mlflow.entities import AssessmentSource, AssessmentSourceType, SpanType
 
-import permit_risk_agent as A
+import leak_triage_agent as A
 
-st.set_page_config(page_title="Permit Risk Desk", page_icon=":material/local_fire_department:", layout="wide")
+st.set_page_config(page_title="Leak Response Desk", page_icon=":material/gas_meter:", layout="wide")
 st.markdown(f"<style>{(Path(__file__).parent / 'styles.css').read_text()}</style>", unsafe_allow_html=True)
 
 EXPERIMENT_ID = os.environ.get("MLFLOW_EXPERIMENT_ID")    # from the app's "experiment" resource (app.yaml)
@@ -25,15 +25,17 @@ if EXPERIMENT_ID:
     mlflow.set_experiment(experiment_id=EXPERIMENT_ID)
 
 RULES = {
-    "W-D1": "Hot work in Zone 0 or gas test > 10% LEL", "W-D2": "Single-valve isolation > 10 barg",
-    "W-R1": "Hot work in Zone 1/2", "W-R2": "Confined space entry", "W-R3": "SIMOPS overlap", "W-R4": "SCE impairment",
-    "W-R5": "Sour service, crew H2S cert < 100%", "W-R6": "Integrity grade D/E or open Critical rec", "W-R7": "Night / > 12 h on live HC",
+    "L-G1A": "Gas inside a building / foundation", "L-G1B": "Confined space >= 80% LEL", "L-G1C": "Ignited, blowing or excavation damage",
+    "L-G1D": ">= 80% LEL within 5 ft of a building", "L-G2A": "Confined space 20-80% LEL", "L-G2B": "Under paving >= 40% LEL",
+    "L-G2C": "Within 15 ft of a building", "L-G2D": "Main above 60 psig", "L-P1": "Sensitive site within 300 ft",
+    "L-P2": "Cast iron / bare steel main", "L-P3": "3+ leaks on the main in 5 yrs", "L-P4": "Isolation > 500 customers",
+    "L-P5": "Main condition D/E or open Critical rec",
 }
 STARTERS = [
-    ("Which permits are waiting for review?", "See the review queue"),
-    ("Review PTW-26-0107", "Flange work on a pig launcher: the risk is hidden in the inspection report"),
-    ("Review PTW-26-0106", "Night well intervention next to a crane lift"),
-    ("What incidents have happened on pig launcher PL3-LR-301?", "Ask the Operations & HSE Genie Agent"),
+    ("Which leak reports are waiting for triage?", "See the triage queue"),
+    ("Triage LK-26-0107", "A small leak in open ground: the risk is hidden in the main's condition assessment"),
+    ("Triage LK-26-0114", "Gas odor inside a 300-unit apartment building"),
+    ("What leaks and incidents have happened on main ST-1405?", "Ask the Leak & Asset History Genie Agent"),
 ]
 
 
@@ -53,8 +55,8 @@ def current_user() -> str:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def open_permits() -> list[dict]:
-    return A.run_sql(f"SELECT permit_id, title, work_type, facility_id FROM {A.FQ}.work_permits WHERE status = 'Awaiting review' ORDER BY permit_id")
+def open_leaks() -> list[dict]:
+    return A.run_sql(f"SELECT report_id, address, source, district_id FROM {A.FQ}.leak_reports WHERE status = 'Awaiting triage' ORDER BY report_id")
 
 
 @st.cache_resource(show_spinner="Connecting to the agent and its Lakebase memory...")
@@ -76,9 +78,9 @@ def ask(prompt: str):
 
 def step_lines(node: str, payload: dict) -> list[str]:
     lines = []
-    if node == "intake" and payload.get("permit_id"):
-        lines.append(f"Loaded permit **{payload['permit_id']}** and ran the governed rule check `ptw_check`")
-        lines.append(f"Recalled **{len(payload.get('memories') or [])}** memories from Lakebase (site lessons and your preferences)")
+    if node == "intake" and payload.get("report_id"):
+        lines.append(f"Loaded leak report **{payload['report_id']}** and ran the governed grading rules `leak_grade_check`")
+        lines.append(f"Recalled **{len(payload.get('memories') or [])}** memories from Lakebase (district lessons and your preferences)")
     for m in payload.get("messages", []) or []:
         if isinstance(m, AIMessage) and m.tool_calls:
             for c in m.tool_calls:
@@ -87,27 +89,28 @@ def step_lines(node: str, payload: dict) -> list[str]:
         elif isinstance(m, ToolMessage):
             lines.append(f"`{m.name}` returned {len(str(m.content)):,} characters")
     if node == "decide":
-        lines.append("Wrote the recommendation and saved the review to Lakebase")
+        lines.append("Wrote the recommendation and saved the triage to Lakebase")
     return lines
 
 
 def render_decision(d: dict):
-    st.markdown(f"""<div class="rd-decision rd-{d['decision']}"><div class="label">{d.get('permit_id', '')} - recommendation - confidence {d.get('confidence', '')}</div>
-<div class="value">{d['decision']}</div><div class="sub">Approval needed: {d.get('required_approver', '')}</div></div>""", unsafe_allow_html=True)
+    grade = d.get("grade", "")
+    st.markdown(f"""<div class="rd-decision rd-g{grade[-1:]}"><div class="label">{d.get('report_id', '')} - recommended grade - confidence {d.get('confidence', '')}</div>
+<div class="value">{grade} - {d.get('response_time', '')}</div><div class="sub">Approval needed: {d.get('required_approver', '')}</div></div>""", unsafe_allow_html=True)
     rules = d.get("triggered_rules") or []
     st.markdown(" ".join(f"<span class='rd-chip'>{r} - {RULES.get(r, '')}</span>" for r in rules)
-                or "<span class='rd-chip ok'>No PTW rules triggered</span>", unsafe_allow_html=True)
+                or "<span class='rd-chip ok'>No grading rules or priority factors triggered</span>", unsafe_allow_html=True)
     st.markdown(d.get("memo", ""))
     if d.get("memory_used"):
         st.markdown("<div class='rd-section-title'>Remembered from Lakebase</div>", unsafe_allow_html=True)
         st.markdown("\n".join(f"- <span class='rd-mem'>{x}</span>" for x in d["memory_used"]), unsafe_allow_html=True)
-    with st.expander("Conditions, risks and sources"):
-        for title, key in [("Conditions before work starts", "conditions_before_work"), ("Key risks", "key_risks"),
+    with st.expander("Actions, risks and sources"):
+        for title, key in [("Actions required", "actions_required"), ("Key risks", "key_risks"),
                            ("Missing or to verify", "missing_information"), ("Sources", "citations")]:
             if d.get(key):
                 st.markdown(f"**{title}**\n" + "\n".join(f"- {x}" for x in d[key]))
         if d.get("operational_context"):
-            st.markdown(f"**Operational history (Genie Agent)**\n\n{d['operational_context']}")
+            st.markdown(f"**Leak and incident history (Genie Agent)**\n\n{d['operational_context']}")
 
 
 # ----------------------------------------------------------------------------- state
@@ -129,8 +132,8 @@ log = state.get("chat_log") or []
 
 # ----------------------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.markdown("### Permit Risk Desk")
-    st.caption("Meridian Basin Energy (fictional) - AI assistant for permit-to-work reviews")
+    st.markdown("### Leak Response Desk")
+    st.caption("Northfield Gas (fictional) - AI assistant for gas leak triage")
     st.button("New conversation", icon=":material/add:", use_container_width=True, on_click=new_conversation)
     if memory_error:
         st.error(f"Lakebase memory unavailable: {memory_error}")
@@ -153,10 +156,10 @@ with st.sidebar:
             new_conversation()
             st.rerun()
 
-    with st.expander("Permits awaiting review"):
-        for p in open_permits():
-            st.button(f"{p['permit_id']} - {p['title'][:34]}", key=f"p-{p['permit_id']}", use_container_width=True,
-                      on_click=ask, args=(f"Review {p['permit_id']}",))
+    with st.expander("Leak reports awaiting triage"):
+        for p in open_leaks():
+            st.button(f"{p['report_id']} - {p['address'][:34]}", key=f"p-{p['report_id']}", use_container_width=True,
+                      on_click=ask, args=(f"Triage {p['report_id']}",))
 
     if not memory_error:
         with st.expander("What the agent remembers about you"):
@@ -166,17 +169,18 @@ with st.sidebar:
                 st.caption(f"- {m['note']}")
             if not mine:
                 st.caption('Nothing yet. Try: "Remember that I want memos as 5 bullet points".')
-        if state.get("facility_id"):
-            with st.expander(f"Site lessons learned - {state['facility_id']}"):
-                for m in A.recall(("facility", state["facility_id"]), None, 10):
+        if state.get("district_id"):
+            with st.expander(f"District lessons learned - {state['district_id']}"):
+                for m in A.recall(("district", state["district_id"]), None, 10):
                     st.caption(f"- {m['note']}  \n_{m.get('author', '')}_")
     st.divider()
     st.caption(f"Signed in as {user}")
 
 # ----------------------------------------------------------------------------- conversation
-st.markdown("""<div class="rd-hero"><h1>Permit Risk Desk</h1>
-<p>Ask about the permit queue, or name a permit (e.g. <b>Review PTW-26-0107</b>) and the agent applies the PTW standard, reads the equipment's
-inspection report, checks the site's incident history and lessons learned, and recommends a decision. The permit authority decides.</p></div>""",
+st.markdown("""<div class="rd-hero"><h1>Leak Response Desk</h1>
+<p>Ask about the leak queue, or name a report (e.g. <b>Triage LK-26-0107</b>) and the agent applies the leak grading rules, reads the main's
+condition assessment, checks the leak and incident history and the crews' lessons learned, and recommends a grade, response time and approver.
+The responder and the approver decide.</p></div>""",
             unsafe_allow_html=True)
 
 if not log:
@@ -204,24 +208,24 @@ if log and log[-1]["role"] == "assistant" and last_trace:
         st.link_button("View trace in MLflow", trace_url(last_trace), type="tertiary", icon=":material/timeline:")
     if fb is not None and last_trace not in st.session_state["feedback_logged"]:
         try:
-            mlflow.log_feedback(trace_id=last_trace, name="reviewer_agrees", value=bool(fb),
+            mlflow.log_feedback(trace_id=last_trace, name="specialist_agrees", value=bool(fb),
                                 source=AssessmentSource(source_type=AssessmentSourceType.HUMAN, source_id=user))
             st.session_state["feedback_logged"].add(last_trace)
             st.toast("Thanks - feedback saved on the MLflow trace")
         except Exception as e:
             st.toast(f"Could not save feedback yet ({type(e).__name__}); try again in a few seconds")
 
-prompt = st.chat_input("Ask about permits, or e.g. 'Review PTW-26-0107' / 'Remember that I want memos as 5 bullets'")
+prompt = st.chat_input("Ask about leaks, or e.g. 'Triage LK-26-0107' / 'Remember that I want memos as 5 bullets'")
 prompt = prompt or st.session_state.pop("pending", None)
 if prompt:
     with st.chat_message("user", avatar=":material/person:"):
         st.markdown(prompt)
     with st.chat_message("assistant", avatar=":material/engineering:"):
         with st.status("Working on it...", expanded=True) as status:
-            with mlflow.start_span(name="permit_desk_message", span_type=SpanType.AGENT) as root:
+            with mlflow.start_span(name="leak_desk_message", span_type=SpanType.AGENT) as root:
                 root.set_inputs({"message": prompt, "thread_id": thread_id})
                 ukey = A.user_key(user)                   # traces carry a hashed user key, never the e-mail
-                mlflow.update_current_trace(tags={"app": "permit-risk-desk", "user": ukey, "thread_id": thread_id},
+                mlflow.update_current_trace(tags={"app": "leak-response-desk", "user": ukey, "thread_id": thread_id},
                                             metadata={"mlflow.trace.session": thread_id, "mlflow.trace.user": ukey})
                 reply = None
                 try:
@@ -241,5 +245,5 @@ if prompt:
     st.session_state["traces"][thread_id] = mlflow.get_last_active_trace_id()
     st.rerun()
 
-st.markdown("<div class='rd-footer'>Demo with synthetic data. Recommendations support, and never replace, the permit authority's judgment.</div>",
+st.markdown("<div class='rd-footer'>Demo with synthetic data. Recommendations support, and never replace, the judgment of qualified gas responders.</div>",
             unsafe_allow_html=True)

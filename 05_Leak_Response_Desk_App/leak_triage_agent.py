@@ -1,22 +1,23 @@
-"""Permit-to-Work Risk Agent (LangGraph) with Lakebase memory, for oil and gas permit-to-work reviews.
+"""Gas Leak Triage Agent (LangGraph) with Lakebase memory, for gas distribution leak reports.
 
-An HSE assistant for Meridian Basin Energy (fictional, synthetic data). The person with authority decides; the agent recommends.
-A message that mentions a permit ID starts a structured review; anything else is chat.
-  intake    -> load the permit request + governed rule check (ptw_check) + recall memories from Lakebase
-  research  -> ReAct loop over tools: AI Search over HSE standards / inspection reports, the Genie Agent, rule check
-  decide    -> structured recommendation (Approve / Escalate / Reject) + memo, saved to the review log in Lakebase
+An assistant for the leak management team of Northfield Gas (fictional gas distribution utility, synthetic data).
+The on-site responder and the approver decide; the agent recommends.
+A message that mentions a leak report ID (LK-YY-NNNN) starts a structured triage; anything else is chat.
+  intake    -> load the leak report + governed grading rules (leak_grade_check) + recall memories from Lakebase
+  research  -> ReAct loop over tools: AI Search over gas standards / main condition assessments, the Genie Agent, grading rules
+  decide    -> structured recommendation (Grade 1 / 2 / 3, response time, approver) + memo, saved to the triage log in Lakebase
   chat      -> any other message: answer with the same tools (+ save_memory), on the conversation restored from Lakebase
 
 Memory (Lakebase Postgres, autoscaling project):
   short-term : LangGraph checkpointer (CheckpointSaver) -> every conversation survives restarts
   long-term  : LangGraph store (DatabricksStore, pgvector + GTE embeddings) with namespaces
-                 ("facility", <id>)  lessons learned at a site (from supervisors, or the agent when asked to remember)
-                 ("user", <user key>) reviewer preferences (memo style, language, ...), private to the reviewer
-                 ("reviews", <id>)   log of past reviews of a permit (thread id, decision, approver)
+                 ("district", <id>)   lessons learned in a district (from field crews, or the agent when asked to remember)
+                 ("user", <user key>) responder preferences (memo style, language, ...), private to the user
+                 ("triage", <id>)     log of past triages of a leak report (thread id, grade, approver)
 
 Isolation: every conversation has an owner (table conversation_owners). Lakebase row-level security, keyed on a hash of the
-reviewer's e-mail, only lets a reviewer read their own conversations and private memories; facility lessons and the review log
-are shared on purpose. Conversations expire after OG_CONVERSATION_TTL_DAYS without activity. E-mails are masked in MLflow traces.
+user's e-mail, only lets a user read their own conversations and private memories; district lessons and the triage log
+are shared on purpose. Conversations expire after GAS_CONVERSATION_TTL_DAYS without activity. E-mails are masked in MLflow traces.
 
 Runs the same way in a notebook, a Databricks App and MLflow (models-from-code via ResponsesAgent).
 """
@@ -44,19 +45,19 @@ from pydantic import BaseModel, Field
 # ----------------------------------------------------------------------------- configuration
 # Settings come from environment variables. The YOUR_* defaults are placeholders: fill them in once with
 #   python 00_Setup/Configure.py --catalog <catalog> --warehouse <warehouse-id> --genie-space <genie-space-id>
-CATALOG = os.environ.get("OG_CATALOG", "YOUR_CATALOG")
-SCHEMA = os.environ.get("OG_SCHEMA", "og_permit_desk")
-WAREHOUSE_ID = os.environ.get("OG_WAREHOUSE_ID", "YOUR_WAREHOUSE_ID")
-GENIE_SPACE_ID = os.environ.get("OG_GENIE_SPACE_ID", "YOUR_GENIE_SPACE_ID")
-VS_INDEX = os.environ.get("OG_VS_INDEX", f"{CATALOG}.{SCHEMA}.og_document_chunks_index")
-LLM_ENDPOINT = os.environ.get("OG_LLM_ENDPOINT", "databricks-claude-sonnet-5-5")
+CATALOG = os.environ.get("GAS_CATALOG", "YOUR_CATALOG")
+SCHEMA = os.environ.get("GAS_SCHEMA", "gas_leak_triage")
+WAREHOUSE_ID = os.environ.get("GAS_WAREHOUSE_ID", "YOUR_WAREHOUSE_ID")
+GENIE_SPACE_ID = os.environ.get("GAS_GENIE_SPACE_ID", "YOUR_GENIE_SPACE_ID")
+VS_INDEX = os.environ.get("GAS_VS_INDEX", f"{CATALOG}.{SCHEMA}.gas_document_chunks_index")
+LLM_ENDPOINT = os.environ.get("GAS_LLM_ENDPOINT", "databricks-claude-sonnet-5-5")
 # Optional: governed LLM access through a Unity Gateway model service (OpenAI-compatible). Empty = call the FMAPI endpoint directly.
-LLM_MODEL_SERVICE = os.environ.get("OG_LLM_MODEL_SERVICE", "")
-# Lakebase memory. Set OG_LAKEBASE_PROJECT="" to fall back to in-process memory (nothing persisted).
-LAKEBASE_PROJECT = os.environ.get("OG_LAKEBASE_PROJECT", "og-permit-desk-memory")
-LAKEBASE_BRANCH = os.environ.get("OG_LAKEBASE_BRANCH", "production")
-MEMORY_SCHEMA = os.environ.get("OG_MEMORY_SCHEMA", "agent_memory")
-EMBEDDING_ENDPOINT = os.environ.get("OG_EMBEDDING_ENDPOINT", "databricks-gte-large-en")
+LLM_MODEL_SERVICE = os.environ.get("GAS_LLM_MODEL_SERVICE", "")
+# Lakebase memory. Set GAS_LAKEBASE_PROJECT="" to fall back to in-process memory (nothing persisted).
+LAKEBASE_PROJECT = os.environ.get("GAS_LAKEBASE_PROJECT", "gas-leak-triage-memory")
+LAKEBASE_BRANCH = os.environ.get("GAS_LAKEBASE_BRANCH", "production")
+MEMORY_SCHEMA = os.environ.get("GAS_MEMORY_SCHEMA", "agent_memory")
+EMBEDDING_ENDPOINT = os.environ.get("GAS_EMBEDDING_ENDPOINT", "databricks-gte-large-en")
 EMBEDDING_DIMS = 1024
 FQ = f"{CATALOG}.{SCHEMA}"
 
@@ -103,15 +104,15 @@ def run_sql(statement: str, params: dict | None = None) -> list[dict]:
 
 # ----------------------------------------------------------------------------- Lakebase memory, with per-user isolation
 # Who is acting is set per request (send / stream / get_thread / the app) in a context variable. Every Lakebase connection
-# used by the checkpointer and the store sends it to Postgres (set_config('og.user_key', ...)), where row-level security policies
+# used by the checkpointer and the store sends it to Postgres (set_config('app.user_key', ...)), where row-level security policies
 # (setup_security) only return that user's conversations and private memories.
-_CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("og_user_key", default="")
-_MAINTENANCE: contextvars.ContextVar[bool] = contextvars.ContextVar("og_maintenance", default=False)
-CONVERSATION_TTL_DAYS = int(os.environ.get("OG_CONVERSATION_TTL_DAYS", "90"))
-_IDENTITY_SQL = "SELECT set_config('og.user_key', %s, false), set_config('og.maintenance', %s, false)"
+_CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("gas_user_key", default="")
+_MAINTENANCE: contextvars.ContextVar[bool] = contextvars.ContextVar("gas_maintenance", default=False)
+CONVERSATION_TTL_DAYS = int(os.environ.get("GAS_CONVERSATION_TTL_DAYS", "90"))
+_IDENTITY_SQL = "SELECT set_config('app.user_key', %s, false), set_config('app.maintenance', %s, false)"
 _store = None
 _checkpointer = None
-_LOCAL_OWNERS: dict[str, dict] = {}     # ownership registry when Lakebase is disabled (OG_LAKEBASE_PROJECT="")
+_LOCAL_OWNERS: dict[str, dict] = {}     # ownership registry when Lakebase is disabled (GAS_LAKEBASE_PROJECT="")
 
 
 class ConversationAccessError(PermissionError):
@@ -224,8 +225,8 @@ def setup_security() -> None:
     if not LAKEBASE_PROJECT:
         return
     checkpointer(), memory_store()
-    me = "current_setting('og.user_key', true)"
-    maint = "coalesce(current_setting('og.maintenance', true), '') = 'on'"
+    me = "current_setting('app.user_key', true)"
+    maint = "coalesce(current_setting('app.maintenance', true), '') = 'on'"
     owns_thread = f"thread_id IN (SELECT o.thread_id FROM {_t('conversation_owners')} o WHERE o.owner_key = {me})"
     private_ok = (f"((prefix NOT LIKE 'user.%' AND prefix NOT LIKE 'threads.%') "
                   f"OR prefix = 'user.' || {me} OR prefix = 'threads.' || {me})")
@@ -245,8 +246,8 @@ def setup_security() -> None:
         for table, rule in policies.items():
             conn.execute(f"ALTER TABLE {_t(table)} ENABLE ROW LEVEL SECURITY")
             conn.execute(f"ALTER TABLE {_t(table)} FORCE ROW LEVEL SECURITY")     # applies to the table owner (the app) too
-            conn.execute(f"DROP POLICY IF EXISTS og_isolation ON {_t(table)}")
-            conn.execute(f"CREATE POLICY og_isolation ON {_t(table)} FOR ALL USING ({rule}) WITH CHECK ({rule})")
+            conn.execute(f"DROP POLICY IF EXISTS app_isolation ON {_t(table)}")
+            conn.execute(f"CREATE POLICY app_isolation ON {_t(table)} FOR ALL USING ({rule}) WITH CHECK ({rule})")
 
 
 def claim_conversation(thread_id: str, user_id: str, title: str = "") -> None:
@@ -368,9 +369,9 @@ def rls_self_test() -> dict:
 
 
 # ----------------------------------------------------------------------------- trace hygiene
-# OG_TRACE_REDACTION: "emails" (default) masks e-mail addresses in every span; "content" also replaces all message text with
+# GAS_TRACE_REDACTION: "emails" (default) masks e-mail addresses in every span; "content" also replaces all message text with
 # [redacted] (the trace keeps its structure, timings and tool names); "off" logs everything.
-TRACE_REDACTION = os.environ.get("OG_TRACE_REDACTION", "emails").lower()
+TRACE_REDACTION = os.environ.get("GAS_TRACE_REDACTION", "emails").lower()
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
@@ -415,9 +416,9 @@ def remember(namespace: tuple, note: str, author: str, **extra) -> str:
     return key
 
 
-def list_reviews(permit_id: str, limit: int = 20) -> list[dict]:
-    """Past reviews of a permit (written by the decide node), newest first."""
-    items = memory_store().search(("reviews", permit_id), limit=limit)
+def list_triage(report_id: str, limit: int = 20) -> list[dict]:
+    """Past triages of a leak report (written by the decide node), newest first."""
+    items = memory_store().search(("triage", report_id), limit=limit)
     return sorted(({"key": i.key, **i.value} for i in items), key=lambda r: r.get("created_at", ""), reverse=True)
 
 
@@ -426,29 +427,30 @@ def _fmt_memories(rows: list[dict]) -> str:
 
 
 # ----------------------------------------------------------------------------- data access
-def load_permit(permit_id: str) -> dict:
-    rows = run_sql(f"SELECT p.*, f.facility_name, f.facility_type, f.environment, e.description AS equipment_description, "
-                   f"e.safety_critical AS equipment_safety_critical, e.integrity_grade AS equipment_integrity_grade, e.last_inspection_date "
-                   f"FROM {FQ}.work_permits p JOIN {FQ}.facilities f USING (facility_id) LEFT JOIN {FQ}.equipment e USING (equipment_tag) "
-                   f"WHERE p.permit_id = :pid", {"pid": permit_id})
+def load_leak(report_id: str) -> dict:
+    rows = run_sql(f"SELECT l.*, d.district_name, m.street AS main_street, m.material AS main_material, m.install_year AS main_install_year, "
+                   f"m.diameter_in AS main_diameter_in, m.pressure_class, m.operating_psig, m.cathodic_protection, m.leaks_5y AS main_leaks_5y, "
+                   f"m.customers_on_isolation_segment, m.condition_grade AS main_condition_grade, m.last_condition_assessment "
+                   f"FROM {FQ}.leak_reports l JOIN {FQ}.districts d USING (district_id) LEFT JOIN {FQ}.mains m USING (main_id) "
+                   f"WHERE l.report_id = :rid", {"rid": report_id})
     if not rows:
-        return {"error": f"No permit {permit_id} found"}
+        return {"error": f"No leak report {report_id} found"}
     return {k: v for k, v in rows[0].items() if v is not None}
 
 
-def rule_check(permit_id: str) -> list[dict]:
-    return run_sql(f"SELECT * FROM {FQ}.ptw_check(:pid)", {"pid": permit_id})
+def grade_check(report_id: str) -> list[dict]:
+    return run_sql(f"SELECT * FROM {FQ}.leak_grade_check(:rid)", {"rid": report_id})
 
 
-def find_permit_id(text: str) -> Optional[str]:
-    m = re.search(r"PTW-\d{2}-\d{4}", text or "")
+def find_report_id(text: str) -> Optional[str]:
+    m = re.search(r"LK-\d{2}-\d{4}", text or "")
     return m.group(0) if m else None
 
 
-@mlflow.trace(span_type=SpanType.RETRIEVER, name="ai_search_hse_documents")
-def retrieve_documents(query: str, doc_type: Optional[str] = None, k: int = 5, equipment_tag: Optional[str] = None) -> list[dict]:
-    """AI Search (Vector Search) over HSE standards and asset integrity inspection reports."""
-    f = {k_: v for k_, v in {"doc_type": doc_type, "equipment_tag": equipment_tag}.items() if v}
+@mlflow.trace(span_type=SpanType.RETRIEVER, name="ai_search_gas_documents")
+def retrieve_documents(query: str, doc_type: Optional[str] = None, k: int = 5, main_id: Optional[str] = None) -> list[dict]:
+    """AI Search (Vector Search) over gas standards and main condition assessment reports."""
+    f = {k_: v for k_, v in {"doc_type": doc_type, "main_id": main_id}.items() if v}
     res = ws().vector_search_indexes.query_index(
         index_name=VS_INDEX, columns=["chunk_uid", "doc_type", "file_name", "page_number", "chunk_text"],
         query_text=query, num_results=k, filters_json=json.dumps(f) if f else None)
@@ -462,24 +464,24 @@ def retrieve_documents(query: str, doc_type: Optional[str] = None, k: int = 5, e
     return docs
 
 
-@mlflow.trace(span_type=SpanType.RETRIEVER, name="fetch_inspection_report")
-def fetch_report(equipment_tag: str) -> list[dict]:
-    """Find the equipment's latest asset integrity report with AI Search, then return all of its sections from Delta."""
-    hits = retrieve_documents(f"Asset integrity inspection report for {equipment_tag}", "Asset integrity inspection report", k=3,
-                              equipment_tag=equipment_tag)
+@mlflow.trace(span_type=SpanType.RETRIEVER, name="fetch_condition_assessment")
+def fetch_assessment(main_id: str) -> list[dict]:
+    """Find the main's latest condition assessment with AI Search, then return all of its sections from Delta."""
+    hits = retrieve_documents(f"Condition assessment of main {main_id}", "Main condition assessment", k=3, main_id=main_id)
     if not hits:
         return []
-    rows = run_sql(f"SELECT file_name, page_number, chunk_text, chunk_uid FROM {FQ}.og_document_chunks WHERE file_name = :f ORDER BY chunk_position",
+    rows = run_sql(f"SELECT file_name, page_number, chunk_text, chunk_uid FROM {FQ}.gas_document_chunks WHERE file_name = :f ORDER BY chunk_position",
                    {"f": hits[0]["metadata"]["doc_uri"]})
-    return [{"page_content": r["chunk_text"], "metadata": {"doc_uri": r["file_name"], "doc_type": "Asset integrity inspection report",
+    return [{"page_content": r["chunk_text"], "metadata": {"doc_uri": r["file_name"], "doc_type": "Main condition assessment",
                                                              "page": int(r["page_number"] or 1), "chunk_id": r["chunk_uid"]}} for r in rows]
 
 
 # ----------------------------------------------------------------------------- tools
 @tool
-def search_hse_documents(query: str, doc_type: Optional[Literal["HSE standard", "Asset integrity inspection report"]] = None) -> str:
-    """Search the HSE standards (Permit to Work v4.1, Hot Work and Gas Testing v2.3, Isolation and SCE Management v3.0) and the asset
-    integrity inspection reports. Use doc_type='HSE standard' to quote rule text and the approval authority. Returns cited passages."""
+def search_gas_standards(query: str, doc_type: Optional[Literal["Gas standard", "Main condition assessment"]] = None) -> str:
+    """Search the Northfield Gas standards (Leak Classification and Response v5.0, Distribution Integrity Management Plan v3, Emergency
+    Response and Public Awareness v2) and the main condition assessment reports. Use doc_type='Gas standard' to quote grading rules, response
+    times, approvals and make-safe actions. Returns cited passages."""
     docs = retrieve_documents(query, doc_type)
     if not docs:
         return "No matching passages."
@@ -488,19 +490,19 @@ def search_hse_documents(query: str, doc_type: Optional[Literal["HSE standard", 
 
 
 @tool
-def get_inspection_report(equipment_tag: str) -> str:
-    """Get the FULL latest asset integrity inspection report for an equipment tag (e.g. 'PL3-LR-301'): overall grade, findings and every
-    recommendation with priority and status. Use it to check rule W-R6. Returns 'No report found' if there is none."""
-    docs = fetch_report(equipment_tag)
+def get_condition_assessment(main_id: str) -> str:
+    """Get the FULL latest condition assessment of a gas main (e.g. 'ST-1405'): condition grade, findings and every recommendation with
+    priority and status. Use it to check priority factor L-P5. Returns 'No assessment found' if there is none."""
+    docs = fetch_assessment(main_id)
     if not docs:
-        return f"No asset integrity inspection report found for {equipment_tag}."
+        return f"No condition assessment found for main {main_id}."
     return f"{docs[0]['metadata']['doc_uri']}\n\n" + "\n\n".join(f"(page {d['metadata']['page']})\n{d['page_content']}" for d in docs)
 
 
 @tool
-def ask_operations_genie(question: str) -> str:
-    """Ask the 'Meridian Basin Operations & HSE' Genie Agent about historical data: closed permits, incident rates by facility / work type /
-    contractor, HSE incidents on an equipment tag, equipment register. Ask one specific, self-contained question at a time."""
+def ask_leak_history_genie(question: str) -> str:
+    """Ask the 'Northfield Gas Leak & Asset History' Genie Agent about historical data: repaired leaks by main, district, material or cause,
+    repair times, gas incidents (evacuations, ignitions, outages), the mains register. Ask one specific, self-contained question at a time."""
     with mlflow.start_span(name="genie_agent", span_type=SpanType.TOOL) as span:
         span.set_inputs({"question": question, "space_id": GENIE_SPACE_ID})
         m = ws().genie.start_conversation_and_wait(GENIE_SPACE_ID, question, timeout=timedelta(seconds=180))
@@ -524,57 +526,59 @@ def ask_operations_genie(question: str) -> str:
 
 
 @tool
-def check_permit_rules(permit_id: str) -> str:
-    """Run the governed Unity Catalog function ptw_check for a permit. Returns every PTW rule with triggered true/false and evidence,
-    plus the AUTHORITY row (approval level). triggered=null means manual check."""
-    return json.dumps(rule_check(permit_id), indent=1)
+def check_leak_grade(report_id: str) -> str:
+    """Run the governed Unity Catalog function leak_grade_check for a leak report. Returns every grading rule and priority factor with
+    triggered true/false and evidence, plus the PRELIMINARY grade from the deterministic rules. triggered=null means manual check."""
+    return json.dumps(grade_check(report_id), indent=1)
 
 
 @tool
-def get_permit(permit_id: str) -> str:
-    """Get the permit-to-work request: work type, equipment, hazardous area, isolation, SCE impairment, timing, crew and gas test."""
-    return json.dumps(load_permit(permit_id), indent=1, default=str)
+def get_leak_report(report_id: str) -> str:
+    """Get a leak report: source, address, reading location and % LEL, distance to buildings, ignition / blowing gas / excavation damage,
+    nearby sensitive sites, and the main it is on (material, age, pressure, leak count, customers on the isolation segment)."""
+    return json.dumps(load_leak(report_id), indent=1, default=str)
 
 
 @tool
-def list_open_permits() -> str:
-    """List the permit-to-work requests awaiting review (ID, title, work type, facility, equipment, planned start)."""
-    rows = run_sql(f"SELECT permit_id, title, work_type, facility_id, equipment_tag, hazardous_area_zone, planned_start, duration_hours "
-                   f"FROM {FQ}.work_permits WHERE status = 'Awaiting review' ORDER BY planned_start")
+def list_open_leaks() -> str:
+    """List the leak reports awaiting triage (ID, source, address, district, main, reading, reported time)."""
+    rows = run_sql(f"SELECT report_id, source, address, district_id, main_id, reading_location, max_reading_pct_lel, reported_at "
+                   f"FROM {FQ}.leak_reports WHERE status = 'Awaiting triage' ORDER BY reported_at DESC")
     return json.dumps(rows, indent=1, default=str)
 
 
 @tool
-def recall_memories(query: str, scope: Literal["facility", "user", "both"], state: Annotated[dict, InjectedState],
-                    config: RunnableConfig, facility_id: Optional[str] = None) -> str:
-    """Search long-term memory in Lakebase: lessons learned at a facility ('facility') and the current reviewer's saved preferences
-    ('user'). facility_id defaults to the facility of the permit under review (codes: GP1, CS07, HA, WP12, PL3, TF2)."""
+def recall_memories(query: str, scope: Literal["district", "user", "both"], state: Annotated[dict, InjectedState],
+                    config: RunnableConfig, district_id: Optional[str] = None) -> str:
+    """Search long-term memory in Lakebase: lessons learned by field crews in a district ('district') and the current user's saved
+    preferences ('user'). district_id defaults to the district of the leak under triage (codes: D1 Riverside, D2 Old Town,
+    D3 Northgate Industrial, D4 Lakeview, D5 Hillcrest)."""
     _bind(config)
     out = []
-    fac = facility_id or state.get("facility_id")
-    if scope in ("facility", "both") and fac:
-        out += recall(("facility", fac), query)
+    dist = district_id or state.get("district_id")
+    if scope in ("district", "both") and dist:
+        out += recall(("district", dist), query)
     if scope in ("user", "both"):
         out += recall(user_ns(_user(config)), query)
     return _fmt_memories(out)
 
 
 @tool
-def save_memory(note: str, scope: Literal["facility", "user"], state: Annotated[dict, InjectedState], config: RunnableConfig,
-                facility_id: Optional[str] = None) -> str:
-    """Save a durable memory to Lakebase. scope='user' for the reviewer's personal preferences (memo style, language, what to always check);
-    scope='facility' for a lasting fact or lesson about a site that future reviews should consider (facility_id defaults to the permit
-    under review; codes GP1, CS07, HA, WP12, PL3, TF2). Write one self-contained sentence. Only call this when the user asks you to remember
-    something or states a lasting preference or site fact."""
+def save_memory(note: str, scope: Literal["district", "user"], state: Annotated[dict, InjectedState], config: RunnableConfig,
+                district_id: Optional[str] = None) -> str:
+    """Save a durable memory to Lakebase. scope='user' for the user's personal preferences (memo style, language, what to always check);
+    scope='district' for a lasting fact or lesson about a district that future triages should consider (district_id defaults to the leak
+    under triage; codes D1-D5). Write one self-contained sentence. Only call this when the user asks you to remember something or states a
+    lasting preference or a lasting fact about a district."""
     _bind(config)
     uid = _user(config)
-    if scope == "facility":
-        fac = facility_id or state.get("facility_id")
-        if not fac:
-            return "Which facility is this about? Memory not saved."
-        key = remember(("facility", fac), note, uid, source="agent (asked by reviewer)", permit_id=state.get("permit_id"))
-        return f"Saved to facility memory {fac} (key {key})."
-    key = remember(user_ns(uid), note, uid, source="agent (asked by reviewer)")
+    if scope == "district":
+        dist = district_id or state.get("district_id")
+        if not dist:
+            return "Which district is this about? Memory not saved."
+        key = remember(("district", dist), note, uid, source="agent (asked by user)", report_id=state.get("report_id"))
+        return f"Saved to district memory {dist} (key {key})."
+    key = remember(user_ns(uid), note, uid, source="agent (asked by user)")
     return f"Saved to your personal memory (key {key})."
 
 
@@ -583,59 +587,61 @@ def _user(config: RunnableConfig | None) -> str:
 
 
 # ----------------------------------------------------------------------------- output schema
-class PermitDecision(BaseModel):
-    decision: Literal["Approve", "Escalate", "Reject"] = Field(description="Approve = can be issued at the authority level; Escalate = needs higher approval and controls; Reject = must be re-planned")
-    triggered_rules: list[str] = Field(description="PTW rule IDs that are triggered, e.g. ['W-R1', 'W-R6']. Empty if none.")
-    required_approver: str = Field(description="Permit Issuer, Area Authority, Site Manager, Operations Manager, or 'Not applicable (reject)'")
+class LeakTriage(BaseModel):
+    grade: Literal["Grade 1", "Grade 2", "Grade 3"] = Field(description="Grade 1 = hazardous, act now; Grade 2 = scheduled repair; Grade 3 = monitor")
+    response_time: str = Field(description="'Immediate', 'Repair within 14 days', 'Repair within 90 days' or 'Re-evaluate within 12 months'")
+    triggered_rules: list[str] = Field(description="Grading rule and priority factor IDs that are triggered, e.g. ['L-G1A', 'L-P2']. Empty if none.")
+    required_approver: str = Field(description="On-call Supervisor, Operations Manager, Distribution Engineer, Leak Program Coordinator or Leak Survey Technician")
     key_risks: list[str] = Field(description="The 2-5 most important risk observations, each with its evidence")
-    conditions_before_work: list[str] = Field(description="Controls / actions required before work starts (empty for a reject)")
+    actions_required: list[str] = Field(description="Make-safe actions for Grade 1, or the actions and checks required before/at repair")
     missing_information: list[str] = Field(description="Information that is missing or should be verified on site")
-    operational_context: str = Field(description="Relevant history from the Genie Agent (incident rates, past incidents on the equipment), or '' if not checked")
-    memory_used: list[str] = Field(description="Memories recalled from Lakebase (facility lessons, reviewer preferences, past reviews) that influenced this recommendation. Empty if none.")
-    citations: list[str] = Field(description="Sources relied on, e.g. 'MBE_Permit_to_Work_Standard_v4.1.pdf p.3 (section 4, W-R6)'")
+    operational_context: str = Field(description="Relevant history from the Genie Agent (past leaks and incidents on the main or in the district), or '' if not checked")
+    memory_used: list[str] = Field(description="Memories recalled from Lakebase (district lessons, user preferences, past triages) that influenced this recommendation. Empty if none.")
+    citations: list[str] = Field(description="Sources relied on, e.g. 'NFG_Leak_Classification_and_Response_Standard_v5.0.pdf p.2 (section 3, L-G2B)'")
     confidence: Literal["High", "Medium", "Low"] = Field(description="Confidence in the recommendation")
-    memo: str = Field(description="Review memo in markdown (at most 400 words): summary, rules triggered with evidence, risks, conditions, recommendation")
+    memo: str = Field(description="Triage memo in markdown (at most 400 words): summary, rules triggered with evidence, risks, actions, recommendation")
 
 
 # ----------------------------------------------------------------------------- prompts
 PROMPTS = {
     "research": (
-        "You are the Permit-to-Work risk assistant for HSE reviewers at Meridian Basin Energy (oil and gas, Alberta and offshore Newfoundland).\n"
-        "You already have the permit request, the governed rule check (ptw_check) and the memories recalled from Lakebase. Do this research, "
-        "then stop calling tools:\n"
-        "1. Rule W-R6 needs the latest asset integrity inspection report: call get_inspection_report with the permit's equipment_tag. Record the "
-        "overall grade and every Critical recommendation that is still Open (quote it). If no report exists, say so (missing information for "
-        "safety-critical equipment).\n"
-        "2. Search doc_type='HSE standard' once or twice to quote the triggered rules (and the authority section) with file and page.\n"
-        "3. Ask the Genie Agent ONE question for operational context, e.g. past incidents on this equipment tag or the incident rate for this "
-        "work type at this facility.\n"
-        "Call independent tools in parallel in the same turn. Never contradict the rule check: it is the system of record for thresholds. "
-        "Memories are lessons from people at the site and reviewer preferences: use them as context and to add conditions, never to override rules."),
+        "You are the leak triage assistant for the leak management team at Northfield Gas (gas distribution utility, fictional, synthetic data).\n"
+        "You already have the leak report, the governed grading rules (leak_grade_check) and the memories recalled from Lakebase. Do this "
+        "research, then stop calling tools:\n"
+        "1. Priority factor L-P5 needs the latest condition assessment of the main: call get_condition_assessment with the report's main_id. "
+        "Record the condition grade and every Critical recommendation that is still Open (quote it). If no assessment exists, say so.\n"
+        "2. Search doc_type='Gas standard' once or twice to quote the triggered rules, the response time and the approval section with file and page.\n"
+        "3. Ask the Genie Agent ONE question for operational context, e.g. past leaks and incidents on this main or the leak rate of this material "
+        "in the district.\n"
+        "Call independent tools in parallel in the same turn. Never contradict the grading rules: they are the system of record for thresholds. "
+        "Memories are lessons from field crews and user preferences: use them as context and to add actions, never to downgrade a leak."),
     "decide": (
-        "You write the final permit review recommendation for a Meridian Basin Energy HSE reviewer. The authority decides; you recommend.\n"
-        "Decision logic (PTW Standard v4.1 section 5):\n"
-        "- Any rule starting with W-D triggered -> Reject (required_approver = 'Not applicable (reject)').\n"
-        "- Otherwise any W-R rule triggered, including W-R6 from the inspection report -> Escalate; required_approver is the higher of "
-        "'Site Manager' and the AUTHORITY level (order: Permit Issuer < Area Authority < Site Manager < Operations Manager).\n"
-        "- Otherwise -> Approve, with required_approver = the AUTHORITY level.\n"
-        "triggered_rules must list every rule with triggered=true in the rule check, plus W-R6 if the inspection report shows grade D/E or an open "
-        "Critical recommendation. Cite the standard file and page for each rule and the inspection report you used. Put open Critical "
-        "recommendations, SCE compensating measures, SIMOPS controls and relevant facility lessons from memory under conditions_before_work. "
-        "List the memories you relied on in memory_used. Follow the reviewer's saved preferences for the memo (language, length, format) if any. "
-        "Be factual: use only facts from the tools and memory."),
+        "You write the final leak triage recommendation for a Northfield Gas leak specialist. The responder and the approver decide; you recommend.\n"
+        "Decision logic (Leak Classification and Response Standard v5.0, sections 5 and 6):\n"
+        "- Any L-G1 rule triggered -> Grade 1, response_time 'Immediate'. required_approver = 'Operations Manager' if L-P1 or L-P4 is "
+        "triggered, otherwise 'On-call Supervisor'.\n"
+        "- Otherwise any L-G2 rule or any priority factor (L-P1 to L-P5) triggered -> Grade 2. With any priority factor: response_time "
+        "'Repair within 14 days' and required_approver 'Distribution Engineer'. Without: 'Repair within 90 days' and 'Leak Program Coordinator'.\n"
+        "- Otherwise -> Grade 3, response_time 'Re-evaluate within 12 months', required_approver 'Leak Survey Technician'.\n"
+        "triggered_rules must list every rule with triggered=true in the grading rules, plus L-P5 if the condition assessment shows grade D/E or "
+        "an open Critical recommendation. Cite the standard file and page for each rule and the condition assessment you used. For Grade 1 list "
+        "the make-safe actions under actions_required; add open Critical recommendations, sensitive-site notifications, outage approvals and "
+        "relevant district lessons from memory. List the memories you relied on in memory_used. Follow the user's saved preferences for the memo "
+        "(language, length, format) if any. Be factual: use only facts from the tools and memory."),
     "chat": (
-        "You are the Permit Risk Desk assistant for HSE reviewers at Meridian Basin Energy (fictional oil and gas operator, synthetic data). "
-        "You chat with the reviewer. Earlier turns of this conversation (restored from Lakebase) may contain permit reviews with the rule "
-        "check, research and your recommendation.\n"
-        "- Answer concisely and factually, using tools when you need data: list_open_permits for the review queue, get_permit and "
-        "check_permit_rules for a permit, get_inspection_report for an equipment tag, search_hse_documents for the standards, "
-        "ask_operations_genie for history and incident statistics, recall_memories for lessons learned and the reviewer's preferences.\n"
-        "- A full structured review starts automatically when the reviewer's message mentions a permit ID (PTW-YY-NNNN). If they ask for a "
-        "review without an ID, help them find the permit and tell them to write e.g. 'Review PTW-26-0107'.\n"
-        "- If new information would change a recommendation, explain what changes and who must approve; never relax a governed rule.\n"
-        "- If the reviewer asks you to remember something, or states a lasting preference (scope 'user') or a lasting fact about a site "
-        "(scope 'facility', with its facility_id), call save_memory, then confirm what you saved.\n"
-        "- The permit authority decides; you recommend. Use markdown, keep answers short."),
+        "You are the Leak Response Desk assistant for the leak management team at Northfield Gas (fictional gas distribution utility, synthetic "
+        "data). You chat with a leak specialist. Earlier turns of this conversation (restored from Lakebase) may contain leak triages with the "
+        "grading rules, research and your recommendation.\n"
+        "- Answer concisely and factually, using tools when you need data: list_open_leaks for the queue, get_leak_report and check_leak_grade "
+        "for a report, get_condition_assessment for a main, search_gas_standards for the standards, ask_leak_history_genie for history and "
+        "statistics, recall_memories for district lessons and the user's preferences.\n"
+        "- A full structured triage starts automatically when the user's message mentions a leak report ID (LK-YY-NNNN). If they ask for a "
+        "triage without an ID, help them find the report and tell them to write e.g. 'Triage LK-26-0107'.\n"
+        "- If new information would change a grade, explain what changes and who must approve; never downgrade a leak below what the governed "
+        "rules require.\n"
+        "- If the user asks you to remember something, or states a lasting preference (scope 'user') or a lasting fact about a district "
+        "(scope 'district', with its district_id), call save_memory, then confirm what you saved.\n"
+        "- The responder and the approver decide; you recommend. Use markdown, keep answers short."),
 }
 
 
@@ -656,16 +662,16 @@ def _for_decision(messages: list) -> list:
 
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    permit_id: Optional[str]                        # permit of the latest review in this conversation
-    facility_id: Optional[str]
+    report_id: Optional[str]                        # leak report of the latest triage in this conversation
+    district_id: Optional[str]
     decision: Optional[dict]                        # latest structured recommendation
     memories: Optional[list[dict]]
-    review_start: Optional[int]                     # index in messages where the current review starts
+    review_start: Optional[int]                     # index in messages where the current triage starts
     turn_start: Optional[int]                       # index in messages where the current chat turn starts
     chat_log: Annotated[list[dict], add]            # what the reviewer sees: {role, content, decision?}
 
 
-DECISION_SCHEMA = json.dumps(PermitDecision.model_json_schema(), indent=1)
+DECISION_SCHEMA = json.dumps(LeakTriage.model_json_schema(), indent=1)
 
 
 def _text(msg) -> str:
@@ -676,25 +682,25 @@ def _text(msg) -> str:
     return "".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") in ("text", "output_text")) if isinstance(c, list) else str(c)
 
 
-def parse_decision(text: str) -> PermitDecision:
+def parse_decision(text: str) -> LeakTriage:
     """Pull the JSON object out of the model's reply and validate it against the schema."""
     m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S) or re.search(r"(\{.*\})", text, re.S)
     if not m:
         raise ValueError("no JSON object in the reply")
-    return PermitDecision.model_validate_json(m.group(1))
+    return LeakTriage.model_validate_json(m.group(1))
 
 
 def build_graph(with_checkpointer: bool = True):
     llm = make_llm()
-    research_tools = [get_inspection_report, search_hse_documents, ask_operations_genie, check_permit_rules, get_permit, recall_memories]
-    chat_tools = research_tools + [list_open_permits, save_memory]
+    research_tools = [get_condition_assessment, search_gas_standards, ask_leak_history_genie, check_leak_grade, get_leak_report, recall_memories]
+    chat_tools = research_tools + [list_open_leaks, save_memory]
     llm_research = llm.bind_tools(research_tools)
     llm_chat = llm.bind_tools(chat_tools)
 
     def entry(state: AgentState):
-        """A message that names a permit not reviewed yet in this conversation starts a structured review; anything else is chat."""
-        pid = find_permit_id(_text(state["messages"][-1]))
-        if pid and (pid != state.get("permit_id") or not state.get("decision")):
+        """A message that names a leak report not triaged yet in this conversation starts a structured triage; anything else is chat."""
+        rid = find_report_id(_text(state["messages"][-1]))
+        if rid and (rid != state.get("report_id") or not state.get("decision")):
             return "intake"
         return "start_chat"
 
@@ -702,28 +708,29 @@ def build_graph(with_checkpointer: bool = True):
         _bind(config)
         request = _text(state["messages"][-1])
         start = len(state["messages"]) - 1
-        pid = find_permit_id(request)
-        permit = load_permit(pid)
+        rid = find_report_id(request)
+        leak = load_leak(rid)
         log = [{"role": "user", "content": request}]
-        if "error" in permit:
-            msg = f"I could not find permit {pid}. Ask me to list the open permits."
+        if "error" in leak:
+            msg = f"I could not find leak report {rid}. Ask me to list the open leak reports."
             return {"review_start": start, "messages": [AIMessage(content=msg)], "chat_log": log + [{"role": "assistant", "content": msg}],
-                    "permit_id": None, "decision": None}
-        fac = recall(("facility", permit.get("facility_id")), f"{permit.get('work_type')} {permit.get('title')} {permit.get('equipment_tag')}", 5)
-        usr = recall(user_ns(_user(config)), "memo preferences and review habits", 5)
-        past = list_reviews(pid, 3)
-        ctx = (f"Permit {pid} - request from the electronic PTW system:\n{json.dumps(permit, indent=1, default=str)}"
-               f"\n\nGoverned rule check (UC function {FQ}.ptw_check):\n{json.dumps(rule_check(pid), indent=1)}"
-               f"\n\nLong-term memory recalled from Lakebase:\nFacility {permit.get('facility_id')} lessons learned:\n{_fmt_memories(fac)}"
-               f"\nReviewer ({_user(config)}) preferences:\n{_fmt_memories(usr)}"
-               "\nPrevious reviews of this permit:\n" + ("\n".join(f"- {r['created_at']}: {r['decision']} (approver {r['required_approver']}, "
-                                                                   f"rules {', '.join(r.get('triggered_rules') or []) or 'none'}) by {r['user']}"
+                    "report_id": None, "decision": None}
+        dist = recall(("district", leak.get("district_id")),
+                      f"{leak.get('source')} {leak.get('reading_location')} {leak.get('main_material')} {leak.get('address')}", 5)
+        usr = recall(user_ns(_user(config)), "memo preferences and triage habits", 5)
+        past = list_triage(rid, 3)
+        ctx = (f"Leak report {rid}:\n{json.dumps(leak, indent=1, default=str)}"
+               f"\n\nGoverned grading rules (UC function {FQ}.leak_grade_check):\n{json.dumps(grade_check(rid), indent=1)}"
+               f"\n\nLong-term memory recalled from Lakebase:\nDistrict {leak.get('district_id')} ({leak.get('district_name')}) lessons learned:\n{_fmt_memories(dist)}"
+               f"\nUser ({_user(config)}) preferences:\n{_fmt_memories(usr)}"
+               "\nPrevious triages of this report:\n" + ("\n".join(f"- {r['created_at']}: {r['grade']} ({r['response_time']}, approver "
+                                                                   f"{r['required_approver']}, rules {', '.join(r.get('triggered_rules') or []) or 'none'}) by {r['user']}"
                                                                    for r in past) or "- none"))
-        return {"permit_id": pid, "facility_id": permit.get("facility_id"), "memories": fac + usr, "review_start": start, "decision": None,
+        return {"report_id": rid, "district_id": leak.get("district_id"), "memories": dist + usr, "review_start": start, "decision": None,
                 "messages": [HumanMessage(content=ctx)], "chat_log": log}
 
     def route_intake(state: AgentState):
-        return "research" if state.get("permit_id") else END
+        return "research" if state.get("report_id") else END
 
     def research(state: AgentState):
         msgs = state["messages"][state.get("review_start") or 0:]
@@ -735,7 +742,7 @@ def build_graph(with_checkpointer: bool = True):
 
     def decide(state: AgentState, config: RunnableConfig):
         _bind(config)
-        ask = HumanMessage(content=("Produce the final permit review recommendation now. Reply with ONE JSON object only, in a ```json block, "
+        ask = HumanMessage(content=("Produce the final leak triage recommendation now. Reply with ONE JSON object only, in a ```json block, "
                                     f"that validates against this JSON schema:\n{DECISION_SCHEMA}"))
         msgs = [SystemMessage(content=PROMPTS["decide"])] + _for_decision(state["messages"][state.get("review_start") or 0:]) + [ask]
         reply = llm.invoke(msgs)
@@ -746,11 +753,11 @@ def build_graph(with_checkpointer: bool = True):
             d = parse_decision(_text(reply))
         cfg = (config or {}).get("configurable") or {}
         if cfg.get("save_review", True):
-            memory_store().put(("reviews", state["permit_id"]), str(uuid.uuid4()), {
-                "note": f"{state['permit_id']}: {d.decision} - approver {d.required_approver}", "thread_id": cfg.get("thread_id"),
-                "decision": d.decision, "required_approver": d.required_approver, "triggered_rules": d.triggered_rules,
-                "user": _user(config), "created_at": _now()})
-        dd = d.model_dump() | {"permit_id": state["permit_id"]}
+            memory_store().put(("triage", state["report_id"]), str(uuid.uuid4()), {
+                "note": f"{state['report_id']}: {d.grade} - {d.response_time} - approver {d.required_approver}", "thread_id": cfg.get("thread_id"),
+                "grade": d.grade, "response_time": d.response_time, "required_approver": d.required_approver,
+                "triggered_rules": d.triggered_rules, "user": _user(config), "created_at": _now()})
+        dd = d.model_dump() | {"report_id": state["report_id"]}
         return {"decision": dd, "messages": [AIMessage(content=d.memo)],
                 "chat_log": [{"role": "assistant", "content": d.memo, "decision": dd}]}
 
@@ -825,9 +832,9 @@ def stream(thread_id: str, message: str, user_id: str = "anonymous"):
         touch_conversation(thread_id, user_id)
 
 
-def review_permit(request: str, user_id: str = "anonymous", thread_id: Optional[str] = None, save_review: bool = True) -> dict:
-    """Used by evaluation and notebooks: run a review on a new conversation and return the structured decision (+ thread id)."""
-    thread_id = thread_id or f"review-{uuid.uuid4()}"
+def triage_leak(request: str, user_id: str = "anonymous", thread_id: Optional[str] = None, save_review: bool = True) -> dict:
+    """Used by evaluation and notebooks: run a triage on a new conversation and return the structured recommendation (+ thread id)."""
+    thread_id = thread_id or f"triage-{uuid.uuid4()}"
     reply = send(thread_id, request, user_id, save_review)
     return dict(reply.get("decision") or {"memo": reply.get("content", "")}) | {"thread_id": thread_id}
 
@@ -838,7 +845,7 @@ def chat(thread_id: str, message: str, user_id: str = "anonymous") -> str:
 
 
 def get_thread(thread_id: str, user_id: str) -> dict:
-    """Current state of one of the user's conversations (chat log, latest decision, permit).
+    """Current state of one of the user's conversations (chat log, latest triage, leak report).
     Returns {} for a new conversation, and also for someone else's (nothing is revealed about it)."""
     if not owns_conversation(thread_id, user_id):
         return {}
@@ -852,7 +859,7 @@ from mlflow.pyfunc import ResponsesAgent
 from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse
 
 
-class PermitRiskAgent(ResponsesAgent):
+class LeakTriageAgent(ResponsesAgent):
     """custom_inputs: thread_id (continue a conversation). The user comes from the request context (the authenticated caller);
     custom_inputs.user_id is only a fallback for trusted callers (notebooks, evaluation). Ownership is enforced by send()."""
 
@@ -869,5 +876,5 @@ class PermitRiskAgent(ResponsesAgent):
 
 
 mlflow.langchain.autolog()
-AGENT = PermitRiskAgent()
+AGENT = LeakTriageAgent()
 mlflow.models.set_model(AGENT)

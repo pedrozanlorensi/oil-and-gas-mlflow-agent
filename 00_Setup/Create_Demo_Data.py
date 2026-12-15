@@ -1,17 +1,16 @@
-"""Create the synthetic Oil & Gas data for the Permit-to-Work Risk Desk demo.
+"""Create the synthetic gas distribution data for the Leak Triage Agent demo.
 
-Meridian Basin Energy is fictional and every row is synthetic. Run locally:
-    python 00_Setup/Create_Demo_Data.py --profile <profile> --warehouse <warehouse-id> --catalog <catalog> --schema og_permit_desk
+Northfield Gas is a fictional gas distribution utility and every row is synthetic. Run locally:
+    python 00_Setup/Create_Demo_Data.py --profile <profile> --warehouse <warehouse-id> --catalog <catalog> --schema gas_leak_triage
 
 Creates (Unity Catalog):
-  facilities, equipment, work_permits                 -> the permit requests the agent reviews (system of record: CMMS / ePTW)
-  permit_history, hse_incidents                       -> history for the Genie Agent (operations & HSE analytics)
-  og_document_chunks                                  -> HSE standards + asset integrity inspection reports (AI Search source)
-  ptw_check(permit_id)                                -> governed SQL function with the Permit-to-Work rules
-  ptw_eval_set                                        -> 14 permits with expected decisions for MLflow evaluation
+  districts, mains, leak_reports                      -> the network and the open leak reports the agent triages
+  leak_history, gas_incidents                         -> 3 years of history for the Genie Agent
+  gas_document_chunks                                 -> standards + main condition assessment reports (AI Search source)
+  leak_grade_check(report_id)                         -> governed SQL function with the leak grading rules
+  leak_eval_set                                       -> 14 leak reports with the expected grade for MLflow evaluation
 """
 import argparse
-import json
 import random
 from datetime import date, datetime, timedelta
 
@@ -22,7 +21,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--profile", required=True)
 ap.add_argument("--warehouse", required=True)
 ap.add_argument("--catalog", required=True)
-ap.add_argument("--schema", default="og_permit_desk")
+ap.add_argument("--schema", default="gas_leak_triage")
 args = ap.parse_args()
 w = WorkspaceClient(profile=args.profile)
 FQ = f"{args.catalog}.{args.schema}"
@@ -59,356 +58,297 @@ def create_table(name: str, ddl_cols: str, rows: list[tuple], comment: str, chun
     print(f"  {name}: {len(rows)} rows")
 
 
-# ----------------------------------------------------------------------------------------------- facilities
-FACILITIES = [
-    # id, name, type, region, environment, h2s_ppm (process), staffing
-    ("GP1", "Kestrel Gas Plant", "Gas processing plant", "Alberta", "Onshore", 2500, "24/7 manned"),
-    ("CS07", "Pembina Compressor Station 7", "Compressor station", "Alberta", "Onshore", 0, "Day shift, remote monitored at night"),
-    ("HA", "Harrier Alpha Platform", "Offshore production platform", "Newfoundland Offshore", "Offshore", 15, "24/7 manned (POB 86)"),
-    ("WP12", "Redwater Well Pad 12", "Oil well pad (6 wells)", "Alberta", "Onshore", 40, "Unmanned, daily operator visit"),
-    ("PL3", "PL-3 Sales Gas Pipeline (Km 0-42)", "Pipeline and pigging facilities", "Alberta", "Onshore", 0, "Unmanned, SCADA monitored"),
-    ("TF2", "Edmonton Terminal Tank Farm 2", "Crude oil storage terminal", "Alberta", "Onshore", 5, "24/7 manned"),
+# ----------------------------------------------------------------------------------------------- network
+DISTRICTS = [
+    # id, name, description, customers, dominant main material
+    ("D1", "Riverside", "Mixed residential along the river; steel mains with cathodic protection, a river crossing", 61000, "Coated steel"),
+    ("D2", "Old Town", "Historic centre; oldest network with cast iron and bare steel mains", 48000, "Cast iron"),
+    ("D3", "Northgate Industrial", "Industrial park with high-pressure supply to large customers", 3200, "Coated steel"),
+    ("D4", "Lakeview", "Suburban homes built 1995-2015; polyethylene network", 92000, "Polyethylene (PE)"),
+    ("D5", "Hillcrest", "Residential hills, schools and a hospital; 1970s-80s plastic and steel", 74000, "Vintage PE (Aldyl-A)"),
 ]
 
-EQUIPMENT = [
-    # tag, facility, description, class, service, safety_critical, design_barg, operating_barg, last_inspection, grade
-    ("GP1-E-140", "GP1", "Amine regenerator reboiler E-140 and support steel", "Heat exchanger", "Sour gas / rich amine", False, 6.0, 1.8, date(2026, 6, 4), "B"),
-    ("GP1-V-101", "GP1", "Inlet separator V-101", "Pressure vessel", "Sour gas", True, 85.0, 62.0, date(2026, 3, 18), "B"),
-    ("GP1-V-110", "GP1", "Inlet slug catcher V-110 and pressure safety valve PSV-110A", "Pressure vessel", "Sour gas", True, 85.0, 61.0, date(2026, 5, 9), "B"),
-    ("GP1-B-310", "GP1", "Sulphur recovery unit air blower B-310 (6.6 kV motor)", "Rotating equipment", "Air / sour tail gas area", False, 1.5, 0.7, date(2025, 11, 20), "A"),
-    ("CS07-K-201", "CS07", "Reciprocating compressor K-201 and discharge piping", "Rotating equipment", "Sweet natural gas", True, 99.0, 68.0, date(2026, 8, 27), "C"),
-    ("CS07-LT-205", "CS07", "Suction scrubber level transmitter LT-205", "Instrument", "Sweet natural gas", False, 99.0, 32.0, date(2026, 8, 27), "A"),
-    ("HA-WHD-01", "HA", "Wellhead deck module WHD-01 (grating, manifolds)", "Structure / piping", "Oil and associated gas", True, 155.0, 104.0, date(2026, 7, 15), "B"),
-    ("HA-LB-02", "HA", "Lifeboat 2 davit and fall wires", "Life-saving appliance", "Not applicable", True, None, None, date(2026, 9, 2), "A"),
-    ("WP12-W04", "WP12", "Well 12-04 wellhead and christmas tree", "Wellhead", "Oil with associated gas", True, 210.0, 38.0, date(2026, 4, 22), "A"),
-    ("WP12-P-02", "WP12", "Produced fluid transfer pump skid P-02", "Rotating equipment", "Crude / produced water", False, 40.0, 18.0, date(2025, 12, 1), "B"),
-    ("PL3-LR-301", "PL3", "Pig launcher LR-301 and isolation valve MV-301 (Km 0)", "Pipeline / pressure equipment", "Sweet sales gas", True, 99.0, 71.0, date(2026, 10, 30), "D"),
-    ("TF2-T-204", "TF2", "Crude storage tank T-204 (120,000 bbl floating roof)", "Storage tank", "Crude oil", True, None, None, date(2026, 2, 12), "C"),
-    ("TF2-WS-01", "TF2", "Maintenance workshop fabrication bay (non-hazardous)", "Building", "Not applicable", False, None, None, date(2026, 1, 10), "A"),
+MAINS = [
+    # main_id, district, street, material, install_year, diameter_in, pressure_class, operating_psig, cathodic_protection, leaks_5y,
+    # customers_on_isolation_segment, last_condition_assessment, condition_grade
+    ("CI-2201", "D2", "Elm Street (3rd to 7th Ave)", "Cast iron", 1928, 6, "Low pressure", 0.25, False, 4, 210, date(2025, 9, 14), "C"),
+    ("CI-2215", "D2", "Market Street (King to Queen)", "Cast iron", 1931, 8, "Low pressure", 0.25, False, 5, 340, date(2025, 9, 14), "C"),
+    ("PE-4410", "D4", "Birchwood Crescent", "Polyethylene (PE)", 2006, 4, "Intermediate pressure", 45.0, False, 0, 160, date(2026, 3, 2), "A"),
+    ("PE-4432", "D4", "Lakeshore Drive", "Polyethylene (PE)", 2011, 4, "Intermediate pressure", 45.0, False, 1, 220, date(2026, 3, 2), "A"),
+    ("ST-1130", "D1", "River Road (Mill to Pine)", "Coated steel", 1988, 6, "Intermediate pressure", 45.0, True, 1, 410, date(2026, 5, 20), "B"),
+    ("ST-1405", "D1", "Bridge Street river crossing approach", "Coated steel", 1962, 8, "Intermediate pressure", 50.0, True, 1, 80, date(2026, 10, 28), "D"),
+    ("HP-0610", "D3", "Foundry Avenue feeder", "Coated steel", 1979, 6, "High pressure", 150.0, True, 0, 2400, date(2026, 6, 11), "B"),
+    ("HP-0622", "D1", "Harbour Way feeder", "Coated steel", 1984, 8, "High pressure", 90.0, True, 2, 480, date(2026, 6, 11), "B"),
+    ("ST-3302", "D3", "Kiln Street services", "Coated steel", 1992, 2, "Intermediate pressure", 45.0, True, 0, 120, date(2026, 4, 9), "A"),
+    ("AL-5106", "D5", "School Lane", "Vintage PE (Aldyl-A)", 1979, 4, "Intermediate pressure", 30.0, False, 2, 300, date(2026, 2, 17), "C"),
+    ("AL-5120", "D5", "Summit Avenue (Hillcrest Towers)", "Vintage PE (Aldyl-A)", 1982, 4, "Intermediate pressure", 30.0, False, 1, 650, date(2026, 2, 17), "C"),
+    ("PE-5140", "D5", "Orchard Close", "Polyethylene (PE)", 2001, 2, "Low pressure", 0.25, False, 0, 90, date(2026, 2, 17), "A"),
+    ("ST-1150", "D1", "Mill Lane", "Coated steel", 1990, 4, "Intermediate pressure", 45.0, True, 0, 140, date(2026, 5, 20), "B"),
 ]
 
-# ----------------------------------------------------------------------------------------------- the 14 permit requests
-P = []
+# ----------------------------------------------------------------------------------------------- the 14 open leak reports
+R = []
 
 
-def permit(pid, fac, tag, work_type, title, description, zone, isolation, live_hc, op_barg, sce, start, hours, night, contractor, crew,
-           h2s_cert_pct, lel, requested_by, received):
-    h2s = next(f[5] for f in FACILITIES if f[0] == fac)
-    P.append((pid, fac, tag, work_type, title, description, zone, isolation, live_hc, op_barg, sce, h2s, start, hours, night, contractor,
-              crew, h2s_cert_pct, lel, requested_by, received, "Awaiting review"))
+def leak(rid, source, district, main, address, reported, location, lel, dist_ft, ignited, blowing, excavation, sensitive_type,
+         sensitive_ft, description, reported_by):
+    R.append((rid, source, district, main, address, reported, location, lel, dist_ft, ignited, blowing, excavation, sensitive_type,
+              sensitive_ft, description, reported_by, "Awaiting triage"))
 
 
-permit("PTW-26-0101", "GP1", "GP1-E-140", "Hot Work", "Weld repair on reboiler E-140 support steel",
-       "Weld a cracked gusset on the E-140 support structure (approx. 2 h of arc welding, grinding). Equipment drained, purged with nitrogen and blinded. Fire watch assigned.",
-       "Zone 2", "Positive isolation (blinds)", False, 0.0, None, datetime(2026, 12, 16, 7), 8, False, "Northline Services", 4, 100, 0.0,
-       "M. Okafor (Maintenance Planner)", date(2026, 12, 9))
-permit("PTW-26-0102", "CS07", "CS07-LT-205", "Cold Work", "Replace level transmitter LT-205 on suction scrubber",
-       "Like-for-like replacement of a failed guided-wave radar level transmitter. Instrument isolated with the double block and bleed manifold.",
-       "Zone 2", "Double block and bleed", True, 32.0, None, datetime(2026, 12, 15, 8), 4, False, None, 2, None, 0.0,
-       "S. Lindqvist (I&C Lead)", date(2026, 12, 10))
-permit("PTW-26-0103", "HA", "HA-WHD-01", "Hot Work", "Grinding and welding of grating supports on the wellhead deck",
-       "Replace corroded grating support clips on WHD-01 using grinding and stick welding inside a pressurised habitat. Deck fire and gas detection zone FG-WHD-3 to be inhibited during the work.",
-       "Zone 1", "Not applicable (structural work)", True, 104.0, "Fire & gas detection zone FG-WHD-3 inhibited", datetime(2026, 12, 17, 7), 10, False,
-       "Atlantic Fabrication Ltd.", 5, 100, 0.0, "R. Doyle (Offshore Maintenance Supervisor)", date(2026, 12, 8))
-permit("PTW-26-0104", "TF2", "TF2-T-204", "Confined Space Entry", "Entry into crude tank T-204 for internal floor inspection",
-       "Tank emptied, cleaned and degassed. Entry for magnetic flux leakage floor scan. All nozzles blinded. Continuous atmospheric monitoring and standby attendant planned.",
-       "Zone 1", "Positive isolation (blinds)", False, 0.0, None, datetime(2026, 12, 18, 7), 10, False, "TankScan Inspection Inc.", 3, 100, 0.5,
-       "A. Novak (Integrity Engineer)", date(2026, 12, 7))
-permit("PTW-26-0105", "GP1", "GP1-V-101", "Hot Work", "Hot tap welding on inlet separator V-101 nozzle",
-       "Weld a reinforcing pad around nozzle N4 on V-101 while the vessel stays in service (hot tap). Work location is inside the Zone 0 envelope at the vent.",
-       "Zone 0", "None (in-service hot tap)", True, 62.0, None, datetime(2026, 12, 19, 8), 6, False, "Northline Services", 3, 100, 0.0,
-       "M. Okafor (Maintenance Planner)", date(2026, 12, 11))
-permit("PTW-26-0106", "WP12", "WP12-W04", "Well Intervention", "Slickline gauge run and sliding sleeve shift on well 12-04",
-       "Rig up slickline with pressure control equipment, run memory gauges and shift the sliding sleeve. Planned as a continuous 14 h operation starting at 18:00 to meet the rig schedule.",
-       "Zone 1", "Well barriers (master valve + PCE)", True, 38.0, None, datetime(2026, 12, 16, 18), 14, True, "Prairie Wireline Co.", 4, 100, 0.0,
-       "K. Mbeki (Production Engineer)", date(2026, 12, 9))
-permit("PTW-26-0107", "PL3", "PL3-LR-301", "Cold Work", "Replace flange gasket on pig launcher LR-301 kicker line",
-       "Replace a weeping spiral-wound gasket on the 4-inch kicker line flange of LR-301. Section isolated with double block and bleed, depressurised and purged. Day shift, 6 h.",
-       "Zone 2", "Double block and bleed", True, 71.0, None, datetime(2026, 12, 17, 8), 6, False, None, 3, None, 0.0,
-       "D. Fournier (Pipeline Supervisor)", date(2026, 12, 10))
-permit("PTW-26-0108", "GP1", "GP1-B-310", "Electrical Isolation", "Isolate and replace bearings on SRU blower motor B-310",
-       "Electrical isolation (6.6 kV) of the blower motor and mechanical bearing replacement. Work area is inside the sour tail gas area.",
-       "Zone 2", "Electrical isolation and lock-out", False, 0.7, None, datetime(2026, 12, 21, 7), 9, False, "Voltline Electrical", 4, 75, 0.0,
-       "P. Singh (Electrical Lead)", date(2026, 12, 12))
-permit("PTW-26-0109", "CS07", "CS07-K-201", "Mechanical Work", "Replace pressure gauge PG-212 on K-201 discharge line",
-       "Remove and replace a failed pressure gauge on the K-201 discharge header. Isolation by closing the single root valve; line stays in service.",
-       "Zone 2", "Single valve", True, 68.0, None, datetime(2026, 12, 20, 9), 2, False, None, 1, None, 0.0,
-       "S. Lindqvist (I&C Lead)", date(2026, 12, 12))
-permit("PTW-26-0110", "WP12", "WP12-P-02", "Lifting Operations", "Crane lift to replace transfer pump skid P-02",
-       "40 t mobile crane lift of the new P-02 pump skid. Lift plan LP-2611 issued. Requires the crane to stand next to the well 12-04 wellhead area.",
-       "Zone 2", "Electrical isolation and lock-out", False, 18.0, None, datetime(2026, 12, 17, 2), 6, True, "Bighorn Cranes", 5, 100, 0.0,
-       "K. Mbeki (Production Engineer)", date(2026, 12, 9))
-permit("PTW-26-0111", "HA", "HA-LB-02", "Cold Work", "Replace fall wires on lifeboat 2 davit",
-       "Five-yearly fall wire replacement by the davit manufacturer's technicians. Lifeboat 2 out of service; POB covered by lifeboats 1 and 3.",
-       "Non-hazardous", "Mechanical lock-out", False, None, None, datetime(2026, 12, 22, 8), 5, False, "Davit Services Atlantic", 2, 100, 0.0,
-       "R. Doyle (Offshore Maintenance Supervisor)", date(2026, 12, 11))
-permit("PTW-26-0112", "TF2", "TF2-WS-01", "Hot Work", "Fabricate pipe spools in the workshop fabrication bay",
-       "Cutting and welding of new carbon steel spools in the dedicated non-hazardous workshop bay with extraction.",
-       "Non-hazardous", "Not applicable", False, None, None, datetime(2026, 12, 15, 7), 8, False, None, 2, None, 0.0,
-       "A. Novak (Integrity Engineer)", date(2026, 12, 10))
-permit("PTW-26-0113", "GP1", "GP1-V-110", "Mechanical Work", "Remove PSV-110A for bench testing",
-       "Remove PSV-110A from the slug catcher V-110 for the scheduled bench test. The spare PSV-110B stays in service through the changeover valve.",
-       "Zone 2", "Double block and bleed", True, 61.0, "Pressure safety valve PSV-110A removed from service", datetime(2026, 12, 23, 8), 6, False,
-       "ValveCert Ltd.", 2, 100, 0.0, "M. Okafor (Maintenance Planner)", date(2026, 12, 12))
-permit("PTW-26-0114", "CS07", "CS07-K-201", "Hot Work", "Weld repair of a cracked small-bore connection on K-201 discharge piping",
-       "Weld repair of a cracked 3/4-inch drain connection on the K-201 discharge piping. Last pre-job gas test at the work location read 15% LEL near the packing vent.",
-       "Zone 2", "Double block and bleed", True, 68.0, None, datetime(2026, 12, 24, 7), 6, False, "Northline Services", 3, None, 15.0,
-       "S. Lindqvist (I&C Lead)", date(2026, 12, 13))
+leak("LK-26-0101", "Customer odor call", "D2", "CI-2201", "412 Elm Street (basement)", datetime(2026, 12, 15, 7, 42), "Inside building", 12.0, 0, False, False, False,
+     None, None, "Customer smelled gas in the basement near the meter. First responder's gas detector read 12% LEL at the foundation wall inside.", "Dispatch centre")
+leak("LK-26-0102", "Leak survey", "D4", "PE-4410", "Birchwood Crescent, grass verge opposite no. 18", datetime(2026, 12, 11, 10, 5), "Open ground", 8.0, 40, False, False, False,
+     None, None, "Mobile survey hit, confirmed with bar-hole readings up to 8% LEL in the grass verge. No paving, nearest house 40 ft.", "Survey crew 4")
+leak("LK-26-0103", "Leak survey", "D1", "ST-1130", "River Road at Mill Street, telecom vault TV-118", datetime(2026, 12, 12, 9, 30), "Confined space", 45.0, 30, False, False, False,
+     None, None, "Gas reading of 45% LEL inside a telecom vault next to the main. Vault vented; no buildings within 30 ft.", "Survey crew 2")
+leak("LK-26-0104", "First responder", "D3", "ST-3302", "28 Kiln Street (warehouse service riser)", datetime(2026, 12, 15, 6, 10), "Service riser/meter", 100.0, 1, False, True, False,
+     None, None, "Delivery truck struck the service riser at the warehouse wall. Gas blowing audibly; fire department on scene, building evacuated.", "Fire department")
+leak("LK-26-0105", "Leak survey", "D5", "AL-5106", "School Lane outside no. 9 (under sidewalk)", datetime(2026, 12, 10, 13, 20), "Under paving", 55.0, 25, False, False, False,
+     "School (Hillcrest Elementary)", 180, "Bar-hole readings up to 55% LEL under the concrete sidewalk; wall-to-wall paving so the gas cannot vent. Hillcrest Elementary is 180 ft away.", "Survey crew 5")
+leak("LK-26-0106", "Excavation damage", "D3", "HP-0610", "Foundry Avenue at Smelter Road", datetime(2026, 12, 15, 8, 55), "Open ground", 100.0, 40, False, True, True,
+     None, None, "Contractor's excavator struck the 6-inch high-pressure feeder (150 psig). Gas blowing from the trench; road closed by police.", "Excavation contractor via 911")
+leak("LK-26-0107", "Leak survey", "D1", "ST-1405", "Bridge Street approach, grass bank west of the bridge", datetime(2026, 12, 9, 11, 0), "Open ground", 6.0, 60, False, False, False,
+     None, None, "Low bar-hole readings (up to 6% LEL) on the grass bank over the 8-inch steel main. Open ground, nearest building 60 ft.", "Survey crew 2")
+leak("LK-26-0108", "Customer odor call", "D1", "ST-1150", "Mill Lane sewer manhole MH-207", datetime(2026, 12, 14, 18, 40), "Confined space", 20.0, 35, False, False, False,
+     "Hospital (Riverside General)", 900, "Odor reported at a sewer manhole. Reading 20% LEL inside the manhole, 0% at the surrounding houses.", "Dispatch centre")
+leak("LK-26-0109", "Leak survey", "D4", "PE-4432", "Lakeshore Drive, curb box next to no. 51", datetime(2026, 12, 14, 15, 10), "Open ground", 85.0, 3, False, False, False,
+     "Care home (Lakeview Residence)", 120, "Reading of 85% LEL at the curb box 3 ft from the foundation of no. 51. Lakeview Residence care home is 120 ft away.", "Survey crew 4")
+leak("LK-26-0110", "Leak survey", "D5", "PE-5140", "Orchard Close, front lawn of no. 6", datetime(2026, 12, 13, 10, 45), "Open ground", 15.0, 10, False, False, False,
+     None, None, "Bar-hole reading of 15% LEL in the lawn 10 ft from the house. No reading at the foundation.", "Survey crew 5")
+leak("LK-26-0111", "Leak survey", "D2", "CI-2215", "Market Street, planted median near King Street", datetime(2026, 12, 8, 9, 15), "Open ground", 4.0, 80, False, False, False,
+     None, None, "Small reading (4% LEL) in the planted median over the 1931 cast iron main. Open ground, 80 ft from the nearest building.", "Survey crew 1")
+leak("LK-26-0112", "Employee report", "D4", "PE-4410", "Birchwood Crescent no. 22, meter set", datetime(2026, 12, 12, 14, 0), "Service riser/meter", 2.0, 20, False, False, False,
+     None, None, "Meter reader noticed a faint odor at a freestanding meter set 20 ft from the house. Soap test shows a small leak at the regulator vent fitting.", "Meter reader")
+leak("LK-26-0113", "Leak survey", "D1", "HP-0622", "Harbour Way under the asphalt near the ferry terminal", datetime(2026, 12, 11, 16, 30), "Under paving", 30.0, 30, False, False, False,
+     None, None, "Bar-hole readings up to 30% LEL under asphalt over the 90 psig Harbour Way feeder, 30 ft from the ferry terminal building.", "Survey crew 2")
+leak("LK-26-0114", "Customer odor call", "D5", "AL-5120", "Hillcrest Towers, 120 Summit Ave (3rd floor hallway)", datetime(2026, 12, 15, 9, 20), "Inside building", 3.0, 0, False, False, False,
+     None, None, "Residents report gas odor in the 3rd-floor hallway of a 300-unit building. Reading 3% LEL in the hallway. Isolating the main would cut 650 customers.", "Dispatch centre")
 
 # ----------------------------------------------------------------------------------------------- history for Genie
 random.seed(26)
-WORK_TYPES = ["Hot Work", "Cold Work", "Confined Space Entry", "Electrical Isolation", "Mechanical Work", "Lifting Operations", "Well Intervention", "Excavation"]
-FAC_WT = {"GP1": WORK_TYPES[:6], "CS07": ["Hot Work", "Cold Work", "Electrical Isolation", "Mechanical Work", "Lifting Operations"],
-          "HA": WORK_TYPES[:7], "WP12": ["Cold Work", "Mechanical Work", "Lifting Operations", "Well Intervention", "Excavation"],
-          "PL3": ["Cold Work", "Mechanical Work", "Excavation", "Hot Work"], "TF2": ["Hot Work", "Cold Work", "Confined Space Entry", "Mechanical Work", "Lifting Operations"]}
-FAC_WEIGHT = {"GP1": 1.0, "CS07": 0.5, "HA": 0.9, "WP12": 0.4, "PL3": 0.3, "TF2": 0.6}
-history = []
-n = 0
-for d in range(0, 3 * 365, 1):
+CAUSES = {"Cast iron": ["Joint leak (bell and spigot)", "Graphitization / crack", "Frost heave"], "Bare steel": ["Corrosion", "Joint leak"],
+          "Coated steel": ["Corrosion (coating damage)", "Third-party damage", "Fitting leak"],
+          "Polyethylene (PE)": ["Third-party damage", "Fusion joint failure", "Fitting leak"],
+          "Vintage PE (Aldyl-A)": ["Slow crack growth", "Third-party damage", "Fitting leak"]}
+RATE = {"Cast iron": 0.030, "Bare steel": 0.020, "Coated steel": 0.006, "Polyethylene (PE)": 0.003, "Vintage PE (Aldyl-A)": 0.012}
+history, n = [], 0
+for d in range(3 * 365):
     day = date(2023, 12, 1) + timedelta(days=d)
-    for fac, wgt in FAC_WEIGHT.items():
-        if random.random() < 0.55 * wgt:
+    for m in MAINS:
+        rate = RATE[m[3]] * (2.5 if day.month in (1, 2, 12) and m[3] == "Cast iron" else 1)
+        if random.random() < rate:
             n += 1
-            wt = random.choice(FAC_WT[fac])
-            eq = [e[0] for e in EQUIPMENT if e[1] == fac]
-            outcome = random.choices(["Approved", "Escalated - approved", "Escalated - rejected", "Rejected"], [70, 20, 5, 5])[0]
-            hours = random.choice([2, 4, 6, 8, 8, 10, 12])
-            incident = outcome != "Rejected" and random.random() < (0.035 if wt in ("Hot Work", "Confined Space Entry", "Well Intervention") else 0.012) * (1.8 if fac == "CS07" and wt == "Hot Work" else 1)
-            history.append((f"PTW-{day:%y}-H{n:05d}", fac, random.choice(eq), wt, day, hours, outcome,
-                            random.choice([None, None, "Northline Services", "Atlantic Fabrication Ltd.", "Prairie Wireline Co.", "Voltline Electrical", "Bighorn Cranes"]),
-                            incident))
+            grade = random.choices(["Grade 1", "Grade 2", "Grade 3"], [12, 38, 50])[0]
+            days = {"Grade 1": random.randint(0, 1), "Grade 2": random.randint(5, 90), "Grade 3": random.randint(30, 365)}[grade]
+            history.append((f"LH-{day:%y}-{n:05d}", m[1], m[0], m[3], grade, random.choice(CAUSES[m[3]]), day,
+                            day + timedelta(days=days), days, random.choice(["Customer odor call", "Leak survey", "Leak survey", "Employee report", "First responder"])))
 
-SEVERITY = ["Near miss", "First aid", "Recordable", "Lost time", "Process safety event (Tier 2)"]
-CAUSES = {"Hot Work": ["Hot work ignition of residual hydrocarbons", "Spark/slag fire outside fire blanket", "Burn injury during grinding"],
-          "Cold Work": ["Hand injury during bolting", "Small release from incorrectly torqued flange", "Dropped object"],
-          "Confined Space Entry": ["Atmospheric alarm during entry (LEL)", "Rescue drill failure", "Heat stress"],
-          "Electrical Isolation": ["Isolation error - wrong breaker locked", "Arc flash near miss"],
-          "Mechanical Work": ["Trapped pressure on opening", "Hand injury", "Valve passing during isolation"],
-          "Lifting Operations": ["Load swing contact", "Dropped object from rigging", "Crane outrigger ground failure"],
-          "Well Intervention": ["Wellhead leak during rig-up", "H2S alarm at wellhead", "Wire parted in hole"],
-          "Excavation": ["Line strike near pipeline", "Trench wall collapse near miss"]}
-incidents = []
-for i, h in enumerate([h for h in history if h[8]]):
-    sev = random.choices(SEVERITY, [45, 25, 15, 5, 10])[0]
-    incidents.append((f"INC-{h[4]:%y}-{i + 1:04d}", h[1], h[2], h[0], h[3], h[4], sev, random.choice(CAUSES[h[3]]),
-                      random.choice(["Inadequate isolation verification", "Gas testing not repeated after break", "Permit scope creep",
-                                     "SIMOPS not identified", "Competency / certification gap", "Equipment condition (integrity)", "Weather"]),
-                      random.choice([0, 0, 0, 1, 2, 5]) * 1000 * random.randint(5, 60)))
-# deterministic signals Genie can find
-incidents += [
-    ("INC-25-0901", "CS07", "CS07-K-201", None, "Hot Work", date(2025, 2, 11), "Process safety event (Tier 2)", "Hot work ignition of residual hydrocarbons",
-     "Gas testing not repeated after break", 185000),
-    ("INC-25-0902", "PL3", "PL3-LR-301", None, "Mechanical Work", date(2025, 6, 3), "Process safety event (Tier 2)", "Launcher door seal leak during pigging",
-     "Equipment condition (integrity)", 92000),
-    ("INC-26-0903", "WP12", "WP12-W04", None, "Lifting Operations", date(2026, 1, 28), "Near miss", "Crane outrigger ground failure",
-     "SIMOPS not identified", 0),
+incidents = [
+    ("GI-24-001", "D2", "CI-2215", date(2024, 1, 19), "Gas migrated into a basement on Market Street after a cast iron joint failed in frost; 2 homes evacuated", "Evacuation", 0, 38000),
+    ("GI-25-002", "D3", "HP-0610", date(2025, 4, 8), "Excavation contractor hit the Foundry Avenue feeder; 2,400 customers interrupted for 9 hours", "Third-party damage", 0, 410000),
+    ("GI-25-003", "D1", "ST-1405", date(2025, 8, 22), "Rectifier outage at the Bridge Street crossing left the main without cathodic protection for 7 weeks", "Integrity (corrosion protection)", 0, 0),
+    ("GI-26-004", "D5", "AL-5106", date(2026, 1, 30), "Slow crack growth leak on School Lane; school closed for a day as a precaution", "Material failure", 0, 22000),
+    ("GI-26-005", "D2", "CI-2201", date(2026, 2, 14), "Ignition of gas from a cast iron main crack in a vault on Elm Street; minor injuries to 1 worker", "Ignition", 1, 160000),
 ]
 
-# ----------------------------------------------------------------------------------------------- documents (HSE standards + inspection reports)
+# ----------------------------------------------------------------------------------------------- documents (standards + condition assessment reports)
 DOCS = []
 
 
-def doc(file_name, doc_type, facility_id, equipment_tag, sections):
+def doc(file_name, doc_type, district_id, main_id, sections):
     for i, (page, text) in enumerate(sections):
-        DOCS.append((f"{file_name}#{i:02d}", doc_type, file_name, facility_id, equipment_tag, page, i, text))
+        DOCS.append((f"{file_name}#{i:02d}", doc_type, file_name, district_id, main_id, page, i, text))
 
 
-PTW = "MBE_Permit_to_Work_Standard_v4.1.pdf"
-doc(PTW, "HSE standard", None, None, [
-    (1, "Meridian Basin Energy - Permit to Work (PTW) Standard, version 4.1 (effective 2026-01-01). Section 1 Purpose and scope. "
-        "This standard applies to all non-routine work on MBE operated facilities: gas plants, compressor stations, the Harrier Alpha platform, well pads, "
-        "pipelines and terminals. No work may start without a valid permit issued under this standard. The issuing authority decides; digital assistants may "
-        "recommend but never issue permits."),
-    (1, "Section 2 Roles and approval authority. Permit Issuer (Shift Supervisor): routine cold work and work in non-hazardous areas. "
-        "Area Authority: any work inside a classified hazardous area (Zone 1 or Zone 2). Site Manager: confined space entry, well intervention, work in "
-        "sour service (process H2S above 100 ppm), and every escalated permit (minimum level for an escalation). Operations Manager: any impairment of a "
-        "safety-critical element (SCE) and any hot work offshore. When several apply, the highest authority is required."),
-    (2, "Section 3 Rejection rules. W-D1: Hot work inside a Zone 0 area, or any work where the pre-job gas test exceeds 10% of the lower explosive limit "
-        "(LEL), must be rejected; the job has to be re-planned (e.g. take the equipment out of service, purge, re-test). W-D2: Single-valve isolation is not "
-        "acceptable on live hydrocarbon systems operating above 10 barg; double block and bleed or positive isolation is mandatory. Permits with single-valve "
-        "isolation above 10 barg are rejected."),
-    (2, "Section 4 Escalation rules. W-R1 Hot work in a classified hazardous area (Zone 1 or Zone 2): requires continuous gas monitoring, a dedicated fire "
-        "watch, and escalation. W-R2 Confined space entry: requires an entry plan, rescue plan, continuous atmospheric monitoring and escalation. "
-        "W-R3 Simultaneous operations (SIMOPS): a second permit on the same facility overlapping in time must be escalated so a SIMOPS assessment is done."),
-    (3, "Section 4 (continued). W-R4 Safety-critical element impairment: inhibiting fire and gas detection, overriding ESD, or removing a pressure safety "
-        "valve requires an SCE impairment risk assessment, compensating measures and escalation. W-R5 Sour service competency: when process H2S is above "
-        "100 ppm, 100% of the crew must hold valid H2S Alive certification; anything less is escalated. W-R6 Asset integrity: if the latest asset integrity "
-        "inspection report for the equipment shows an overall grade D or E, or a Critical recommendation that is still Open, the permit must be escalated and "
-        "the Critical item resolved or formally risk-assessed by the Integrity Engineer before work starts. W-R7 Night work or any single shift longer than "
-        "12 hours on live hydrocarbon systems must be escalated (fatigue and visibility)."),
-    (3, "Section 5 Decision logic for reviewers. Any W-D rule triggered -> Reject. Otherwise any W-R rule triggered -> Escalate; the approver is the higher "
-        "of Site Manager and the authority level from section 2. Otherwise -> Approve, with the approver from section 2. Conditions such as open Critical "
-        "integrity items, compensating measures for SCE impairments and SIMOPS controls must be listed as conditions before work starts."),
+STD = "NFG_Leak_Classification_and_Response_Standard_v5.0.pdf"
+doc(STD, "Gas standard", None, None, [
+    (1, "Northfield Gas - Leak Classification and Response Standard, version 5.0 (effective 2026-01-01). Section 1 Purpose. Every reported or "
+        "detected gas leak on the Northfield Gas distribution network is graded on arrival. The grade sets the response time and who must approve "
+        "the response. The on-site responder and the approver decide; digital assistants may recommend a grade but never close or downgrade a leak."),
+    (1, "Section 2 Grade 1: an existing or probable hazard to people or property that requires immediate repair or continuous action until the "
+        "condition is no longer hazardous. L-G1A: any gas reading inside a building, or gas migrating into a building wall or foundation. "
+        "L-G1B: a reading at or above 80% of the lower explosive limit (LEL) in a confined space (manhole, vault, sewer). L-G1C: escaping gas that has "
+        "ignited, blowing or audible gas, or any excavation damage with gas escaping. L-G1D: a reading at or above 80% LEL within 5 feet of a building."),
+    (2, "Section 3 Grade 2: not hazardous at the time of detection but requiring scheduled repair. L-G2A: a reading from 20% up to 80% LEL in a "
+        "confined space. L-G2B: a reading at or above 40% LEL under paving (sidewalk, asphalt, wall-to-wall paving), where gas cannot vent. "
+        "L-G2C: any reading within 15 feet of a building that is not already Grade 1. L-G2D: any leak on a main operating above 60 psig."),
+    (2, "Section 4 Priority factors (from the Distribution Integrity Management Plan). L-P1: a sensitive site (school, hospital, care home) within "
+        "300 feet. L-P2: the main is cast iron or bare steel. L-P3: the main has had 3 or more leaks in the last 5 years. L-P4: isolating the main "
+        "would interrupt more than 500 customers. L-P5: the latest condition assessment of the main shows a condition grade of D or E, or a Critical "
+        "recommendation that is still Open."),
+    (3, "Section 5 Decision logic. Any L-G1 rule triggered -> Grade 1, response Immediate (dispatch now, make safe, continuous action). Otherwise any "
+        "L-G2 rule or any priority factor triggered -> Grade 2; a priority factor upgrades a leak that would otherwise be Grade 3. Grade 2 with any "
+        "priority factor -> repair within 14 days; Grade 2 without priority factors -> repair within 90 days. Otherwise -> Grade 3, re-evaluate within "
+        "12 months at the next survey."),
+    (3, "Section 6 Approval. Grade 1: On-call Supervisor; the Operations Manager must approve when a sensitive site is within 300 feet (L-P1) or when "
+        "isolating the main would interrupt more than 500 customers (L-P4). Grade 2 with a priority factor: Distribution Engineer. Grade 2 without "
+        "priority factors: Leak Program Coordinator. Grade 3: Leak Survey Technician."),
+    (4, "Section 7 Make-safe actions for Grade 1. Evacuate the building or area when gas is inside or near a building; eliminate ignition sources "
+        "(no switches, no vehicles); ventilate confined spaces from outside; establish a safe perimeter with the fire department; check adjacent "
+        "buildings and basements with a gas detector; isolate the main or service if needed; keep continuous presence until the reading is 0%."),
 ])
-HW = "MBE_Hot_Work_and_Gas_Testing_Standard_v2.3.pdf"
-doc(HW, "HSE standard", None, None, [
-    (1, "MBE Hot Work and Gas Testing Standard v2.3. Section 1: hot work includes welding, cutting, grinding, brazing and any spark-producing tool. "
-        "Hot work in Zone 0 is prohibited. In Zone 1 and Zone 2, hot work is allowed only inside a pressurised habitat or with the equipment drained, purged "
-        "and positively isolated."),
-    (1, "Section 2 Gas testing. A pre-job gas test is mandatory at the exact work location, at grade and at the highest leak point. Acceptance: 0% LEL for "
-        "hot work, below 10% LEL for other work. Re-test after every break longer than 30 minutes and continuously monitor during hot work in classified "
-        "areas. Readings above 10% LEL stop the job."),
-    (2, "Section 3 Fire watch and post-work watch: a dedicated fire watch stays for at least 60 minutes after hot work ends. Section 4 Offshore: hot work "
-        "offshore always needs Operations Manager approval and a habitat with gas detection interlocked to the welding power supply."),
+DIMP = "NFG_Distribution_Integrity_Management_Plan_v3.pdf"
+doc(DIMP, "Gas standard", None, None, [
+    (1, "Northfield Gas Distribution Integrity Management Plan (DIMP) v3. Section 2 Threats: corrosion of steel mains (protected by cathodic "
+        "protection), graphitization and joint failure of cast iron, slow crack growth of vintage PE (Aldyl-A), and excavation damage. Cast iron and "
+        "bare steel are scheduled for replacement by 2035."),
+    (2, "Section 4 Condition assessment. Mains are graded A (as new) to E (failed). Grade D: active deterioration that needs action within 60 days. "
+        "Grade E: unfit for service. A Critical recommendation must be closed, or the main formally risk-assessed by the Distribution Engineer, "
+        "before any leak on that main is downgraded or monitored only."),
 ])
-ISO = "MBE_Isolation_and_SCE_Management_Standard_v3.0.pdf"
-doc(ISO, "HSE standard", None, None, [
-    (1, "MBE Isolation and Safety-Critical Element Management Standard v3.0. Section 2 Isolation hierarchy: positive isolation (spades/blinds or removed "
-        "spool) > double block and bleed > single valve. Single valve isolation is only acceptable for non-hydrocarbon systems or hydrocarbon systems at 10 "
-        "barg or below."),
-    (2, "Section 5 SCE impairment. Any SCE (fire and gas detection, ESD valves, PSVs, deluge, lifeboats) taken out of service requires an impairment record, "
-        "a risk assessment, compensating measures (e.g. portable gas detection, fire watch, spare PSV in service), a maximum impairment duration and "
-        "Operations Manager approval."),
+ERP = "NFG_Emergency_Response_and_Public_Awareness_Procedure_v2.pdf"
+doc(ERP, "Gas standard", None, None, [
+    (1, "Northfield Gas Emergency Response and Public Awareness Procedure v2. Section 3 Sensitive sites: for any Grade 1 or Grade 2 leak within 300 "
+        "feet of a school, hospital or care home, notify the site's facilities manager and agree access and evacuation arrangements."),
+    (2, "Section 5 Planned and unplanned outages: isolating a main that interrupts more than 500 customers needs Operations Manager approval, a "
+        "customer communication plan and a relight plan before isolation, except where life safety requires immediate isolation."),
 ])
 
 
-def report(fac, tag, rid, name, inspected, grade, summary, findings, recs):
-    file = f"Asset_Integrity_Report_{tag}_{rid}.pdf"
-    secs = [(1, f"Asset integrity inspection report {rid} - {name} ({tag}), facility {fac}. Inspection date {inspected}. Overall integrity grade: {grade}. {summary}"),
+def report(district, main_id, rid, name, assessed, grade, summary, findings, recs):
+    file = f"Main_Condition_Assessment_{main_id}_{rid}.pdf"
+    secs = [(1, f"Main condition assessment {rid} - {name} ({main_id}), district {district}. Assessment date {assessed}. Condition grade: {grade}. {summary}"),
             (2, "Findings. " + " ".join(findings)),
             (3, "Recommendations (ID | priority | status | due): " + " ; ".join(recs))]
-    doc(file, "Asset integrity inspection report", fac, tag, secs)
+    doc(file, "Main condition assessment", district, main_id, secs)
 
 
-report("PL3", "PL3-LR-301", "AIR-2026-117", "Pig launcher LR-301 and isolation valve MV-301", "2026-10-30", "D",
-       "The launcher barrel shows active external corrosion under the insulation on the bottom quadrant. The equipment remains in service at a derated "
-       "maximum operating pressure pending a fitness-for-service assessment.",
-       ["F1: Ultrasonic thickness mapping found a minimum remaining wall of 6.1 mm on the barrel bottom (nominal 12.7 mm, t-min 7.4 mm) - below minimum "
-        "required thickness.",
-        "F2: The kicker line flange (4-inch) shows weeping and bolt corrosion; bolts at 40% section loss.",
-        "F3: Closure door seal replaced in 2025 after a leak during pigging (see incident INC-25-0902)."],
-       ["R1 | Critical | Open | 2026-12-31 | Complete a fitness-for-service (API 579 level 2) assessment of the barrel and confirm the derate; no mechanical "
-        "work that loads the barrel or its nozzles (including flange bolting) until the FFS is approved by the Integrity Engineer",
-        "R2 | High | Open | 2027-01-31 | Replace kicker line bolting with new studs and nuts; torque per procedure MBE-MP-114",
-        "R3 | Medium | Closed | 2025-07-15 | Replace closure door seal"])
-report("CS07", "CS07-K-201", "AIR-2026-098", "Reciprocating compressor K-201 and discharge piping", "2026-08-27", "C",
-       "Vibration on the discharge piping small-bore connections is above the screening level. No pressure boundary defects found on the main piping.",
-       ["F1: Two small-bore connections on the discharge line show vibration above 15 mm/s.",
-        "F2: Packing vent recovery line partially blocked, causing local gas accumulation near the packing case."],
-       ["R1 | Critical | Closed | 2026-09-15 | Install bracing on drain connection DC-3 (completed 2026-09-10)",
-        "R2 | High | Open | 2027-02-28 | Clear packing vent recovery line and add a gas detector at the packing case",
-        "R3 | Medium | Open | 2027-03-31 | Vibration survey after bracing"])
-report("TF2", "TF2-T-204", "AIR-2026-021", "Crude storage tank T-204", "2026-02-12", "C",
-       "External inspection and floor sampling. Floor plates show moderate soil-side corrosion; an internal inspection is required this year.",
-       ["F1: Annular plate at 68% of nominal thickness in two locations.",
-        "F2: Roof seal in good condition. Foam system tested satisfactory."],
-       ["R1 | Critical | Closed | 2026-04-30 | Reduce fill height to 85% until internal inspection (implemented 2026-03-01)",
-        "R2 | High | Open | 2026-12-31 | Internal MFL floor scan (this is the work planned under the current entry permit)"])
-report("GP1", "GP1-V-110", "AIR-2026-064", "Inlet slug catcher V-110", "2026-05-09", "B",
-       "Vessel in good condition. Pressure safety valves due for bench testing in December 2026.",
-       ["F1: No measurable wall loss. F2: PSV-110A and PSV-110B last bench tested in December 2024 (24-month interval)."],
-       ["R1 | Medium | Open | 2026-12-31 | Bench test PSV-110A and PSV-110B (one at a time, spare in service)"])
-report("GP1", "GP1-E-140", "AIR-2026-071", "Amine regenerator reboiler E-140", "2026-06-04", "B",
-       "Tube bundle and shell acceptable. Cracked gusset on the support steel noted.",
-       ["F1: A 40 mm crack at a support gusset weld toe (support steel, not pressure boundary)."],
-       ["R1 | High | Open | 2026-12-31 | Weld repair of the cracked gusset under a hot work permit with the exchanger purged and blinded"])
-report("HA", "HA-WHD-01", "AIR-2026-088", "Wellhead deck module WHD-01", "2026-07-15", "B",
-       "Structural and piping inspection of the wellhead deck. Grating support clips corroded in bay 3.",
-       ["F1: 14 grating clips corroded beyond repair in bay 3. F2: Manifold piping acceptable."],
-       ["R1 | High | Open | 2027-01-31 | Replace grating clips in bay 3 (hot work in habitat or mechanical clips as an alternative)"])
-report("WP12", "WP12-W04", "AIR-2026-033", "Well 12-04 wellhead", "2026-04-22", "A",
-       "Wellhead and tree valves pass leak-off tests. Barriers verified.", ["F1: No findings."], ["R1 | Low | Closed | 2026-05-01 | Grease tree valves"])
+report("D1", "ST-1405", "MCA-2026-044", "8-inch coated steel main, Bridge Street river crossing approach", "2026-10-28", "D",
+       "Direct assessment after the 2025 rectifier outage (GI-25-003). Active external corrosion found on the main west of the bridge.",
+       ["F1: Pipe-to-soil potentials of -0.62 V to -0.71 V over 140 ft, below the -0.85 V protection criterion.",
+        "F2: Coating disbonded at 3 excavations; corrosion pits up to 70% of wall thickness at dig 2 (grass bank, west of the bridge).",
+        "F3: The rectifier was restored in October 2025, but protection has not recovered on this section."],
+       ["R1 | Critical | Open | 2026-12-31 | Replace the 140 ft section west of the bridge; until then treat any leak on this section as Grade 2 or "
+        "higher and re-check weekly. Do not downgrade or monitor-only any leak on this section",
+        "R2 | High | Open | 2027-01-31 | Install additional anode bed and re-survey cathodic protection",
+        "R3 | Medium | Closed | 2025-10-15 | Repair rectifier RX-14"])
+report("D2", "CI-2201", "MCA-2025-071", "6-inch cast iron main, Elm Street", "2025-09-14", "C",
+       "Cast iron main with graphitization at joints; scheduled for replacement in 2027.",
+       ["F1: Two bell joints with lead/yarn seal deterioration. F2: Graphitization at one coupon, 25% wall."],
+       ["R1 | High | Open | 2027-06-30 | Replace Elm Street cast iron (programme CIR-27)", "R2 | Medium | Open | 2026-12-31 | Winter joint survey"])
+report("D2", "CI-2215", "MCA-2025-072", "8-inch cast iron main, Market Street", "2025-09-14", "C",
+       "Cast iron main with repeated joint leaks; scheduled for replacement in 2027.",
+       ["F1: Five joint leaks repaired in 5 years. F2: No through-wall graphitization found."],
+       ["R1 | High | Open | 2027-06-30 | Replace Market Street cast iron (programme CIR-27)"])
+report("D5", "AL-5106", "MCA-2026-012", "4-inch vintage PE (Aldyl-A) main, School Lane", "2026-02-17", "C",
+       "Vintage Aldyl-A main with known susceptibility to slow crack growth at fittings.",
+       ["F1: Slow crack growth failure at a tee in January 2026 (GI-26-004). F2: Remaining fittings of the same vintage."],
+       ["R1 | High | Open | 2027-03-31 | Replace School Lane Aldyl-A main", "R2 | Medium | Closed | 2026-02-28 | Survey all fittings on School Lane"])
+report("D3", "HP-0610", "MCA-2026-030", "6-inch high-pressure feeder, Foundry Avenue", "2026-06-11", "B",
+       "Feeder in good condition; cathodic protection adequate.", ["F1: No coating defects at 2 inspection digs. F2: Line markers missing at Smelter Road."],
+       ["R1 | Medium | Open | 2026-12-31 | Reinstall line markers at Smelter Road crossing"])
+report("D1", "HP-0622", "MCA-2026-031", "8-inch high-pressure feeder, Harbour Way", "2026-06-11", "B",
+       "Feeder in fair condition; two historic leaks at mechanical fittings.", ["F1: Cathodic protection adequate. F2: Two mechanical fittings near the ferry terminal."],
+       ["R1 | Medium | Open | 2027-03-31 | Replace the two mechanical fittings near the ferry terminal"])
+report("D1", "ST-1130", "MCA-2026-022", "6-inch coated steel main, River Road", "2026-05-20", "B",
+       "Main in good condition; cathodic protection adequate.", ["F1: No findings beyond minor coating damage."], ["R1 | Low | Closed | 2026-06-01 | Touch-up coating"])
 
 # ----------------------------------------------------------------------------------------------- write tables
 print("Creating tables in", FQ)
-create_table("facilities", "facility_id STRING, facility_name STRING, facility_type STRING, region STRING, environment STRING, process_h2s_ppm INT, staffing STRING",
-             FACILITIES, "Meridian Basin Energy operated facilities (synthetic)")
-create_table("equipment", "equipment_tag STRING, facility_id STRING, description STRING, equipment_class STRING, service STRING, safety_critical BOOLEAN, "
-                          "design_pressure_barg DOUBLE, operating_pressure_barg DOUBLE, last_inspection_date DATE, integrity_grade STRING",
-             EQUIPMENT, "Equipment register with latest asset integrity grade (A best, E worst)")
-create_table("work_permits",
-             "permit_id STRING, facility_id STRING, equipment_tag STRING, work_type STRING, title STRING, description STRING, hazardous_area_zone STRING, "
-             "isolation_method STRING, live_hydrocarbon BOOLEAN, operating_pressure_barg DOUBLE, sce_impairment STRING, process_h2s_ppm INT, "
-             "planned_start TIMESTAMP, duration_hours INT, night_work BOOLEAN, contractor STRING, crew_size INT, crew_h2s_certified_pct INT, "
-             "pre_job_gas_test_lel_pct DOUBLE, requested_by STRING, received_date DATE, status STRING",
-             P, "Permit-to-Work requests awaiting review (from the electronic PTW system)")
-create_table("permit_history", "permit_id STRING, facility_id STRING, equipment_tag STRING, work_type STRING, work_date DATE, duration_hours INT, "
-                               "outcome STRING, contractor STRING, had_incident BOOLEAN",
-             history, "Closed permits, last 3 years")
-create_table("hse_incidents", "incident_id STRING, facility_id STRING, equipment_tag STRING, permit_id STRING, work_type STRING, incident_date DATE, "
-                              "severity STRING, description STRING, root_cause_category STRING, cost_usd INT",
-             incidents, "HSE incidents and near misses linked to permitted work, last 3 years")
-create_table("og_document_chunks", "chunk_uid STRING, doc_type STRING, file_name STRING, facility_id STRING, equipment_tag STRING, page_number INT, "
-                                   "chunk_position INT, chunk_text STRING",
-             DOCS, "Chunks of HSE standards and asset integrity inspection reports (source of the AI Search index)")
-sql(f"ALTER TABLE {FQ}.og_document_chunks SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
+create_table("districts", "district_id STRING, district_name STRING, description STRING, customers INT, dominant_material STRING",
+             DISTRICTS, "Northfield Gas distribution districts (synthetic)")
+create_table("mains", "main_id STRING, district_id STRING, street STRING, material STRING, install_year INT, diameter_in INT, pressure_class STRING, "
+                      "operating_psig DOUBLE, cathodic_protection BOOLEAN, leaks_5y INT, customers_on_isolation_segment INT, "
+                      "last_condition_assessment DATE, condition_grade STRING",
+             MAINS, "Gas mains with leak history and latest condition grade (A best, E worst)")
+create_table("leak_reports",
+             "report_id STRING, source STRING, district_id STRING, main_id STRING, address STRING, reported_at TIMESTAMP, reading_location STRING, "
+             "max_reading_pct_lel DOUBLE, distance_to_building_ft INT, gas_ignited BOOLEAN, blowing_gas BOOLEAN, excavation_damage BOOLEAN, "
+             "sensitive_site STRING, sensitive_site_distance_ft INT, description STRING, reported_by STRING, status STRING",
+             R, "Open gas leak reports awaiting triage (customer calls, surveys, first responders, excavation damage)")
+create_table("leak_history", "leak_id STRING, district_id STRING, main_id STRING, material STRING, grade STRING, cause STRING, found_date DATE, "
+                             "repaired_date DATE, days_to_repair INT, source STRING",
+             history, "Repaired leaks, last 3 years")
+create_table("gas_incidents", "incident_id STRING, district_id STRING, main_id STRING, incident_date DATE, description STRING, category STRING, "
+                              "injuries INT, cost_usd INT",
+             incidents, "Gas incidents (evacuations, ignitions, major outages), last 3 years")
+create_table("gas_document_chunks", "chunk_uid STRING, doc_type STRING, file_name STRING, district_id STRING, main_id STRING, page_number INT, "
+                                    "chunk_position INT, chunk_text STRING",
+             DOCS, "Chunks of gas standards and main condition assessment reports (source of the AI Search index)")
+sql(f"ALTER TABLE {FQ}.gas_document_chunks SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
 
 # ----------------------------------------------------------------------------------------------- governed rules
 sql(f"""
-CREATE OR REPLACE FUNCTION {FQ}.ptw_check(pid STRING)
+CREATE OR REPLACE FUNCTION {FQ}.leak_grade_check(rid STRING)
 RETURNS TABLE (rule_id STRING, rule_name STRING, triggered BOOLEAN, evidence STRING)
-COMMENT 'Permit-to-Work rules from MBE PTW Standard v4.1 (sections 3-5). triggered = NULL means a manual check is needed. The AUTHORITY row gives the approval level.'
+COMMENT 'Leak grading rules from the NFG Leak Classification and Response Standard v5.0 (sections 2-4). triggered = NULL means a manual check is needed. The PRELIMINARY row gives the grade from the deterministic rules only.'
 RETURN
-WITH p AS (SELECT * FROM {FQ}.work_permits WHERE permit_id = pid),
-f AS (SELECT p.*, fa.environment FROM p JOIN {FQ}.facilities fa USING (facility_id)),
-s AS (SELECT p.permit_id, count(o.permit_id) AS overlaps, array_join(collect_list(o.permit_id || ' (' || o.work_type || ')'), ', ') AS overlap_list
-      FROM p LEFT JOIN {FQ}.work_permits o
-        ON o.facility_id = p.facility_id AND o.permit_id <> p.permit_id
-       AND o.planned_start < p.planned_start + make_interval(0, 0, 0, 0, p.duration_hours)
-       AND p.planned_start < o.planned_start + make_interval(0, 0, 0, 0, o.duration_hours)
-      GROUP BY p.permit_id)
-SELECT 'W-D1', 'Hot work in Zone 0 or gas test above 10% LEL',
-       (work_type = 'Hot Work' AND hazardous_area_zone = 'Zone 0') OR coalesce(pre_job_gas_test_lel_pct, 0) > 10,
-       concat('Work type ', work_type, ', area ', hazardous_area_zone, ', pre-job gas test ', coalesce(pre_job_gas_test_lel_pct, 0), '% LEL') FROM f
-UNION ALL SELECT 'W-D2', 'Single-valve isolation on live hydrocarbons above 10 barg',
-       isolation_method = 'Single valve' AND live_hydrocarbon AND coalesce(operating_pressure_barg, 0) > 10,
-       concat('Isolation: ', isolation_method, ', live hydrocarbon: ', live_hydrocarbon, ', operating pressure ', coalesce(operating_pressure_barg, 0), ' barg') FROM f
-UNION ALL SELECT 'W-R1', 'Hot work in a Zone 1 / Zone 2 hazardous area',
-       work_type = 'Hot Work' AND hazardous_area_zone IN ('Zone 1', 'Zone 2'), concat('Work type ', work_type, ' in ', hazardous_area_zone) FROM f
-UNION ALL SELECT 'W-R2', 'Confined space entry', work_type = 'Confined Space Entry', concat('Work type ', work_type) FROM f
-UNION ALL SELECT 'W-R3', 'SIMOPS - overlapping permit on the same facility', overlaps > 0,
-       CASE WHEN overlaps > 0 THEN concat('Overlaps with ', overlap_list) ELSE 'No overlapping permit on the facility' END FROM s
-UNION ALL SELECT 'W-R4', 'Safety-critical element impairment', sce_impairment IS NOT NULL, coalesce(sce_impairment, 'No SCE impairment declared') FROM f
-UNION ALL SELECT 'W-R5', 'Sour service (H2S > 100 ppm) with crew H2S certification below 100%',
-       process_h2s_ppm > 100 AND coalesce(crew_h2s_certified_pct, 0) < 100,
-       concat('Process H2S ', process_h2s_ppm, ' ppm, crew H2S Alive certified ', coalesce(crew_h2s_certified_pct, 0), '%') FROM f
-UNION ALL SELECT 'W-R6', 'Asset integrity: report grade D/E or open Critical recommendation', CAST(NULL AS BOOLEAN),
-       concat('MANUAL CHECK: read the latest asset integrity inspection report for ', equipment_tag) FROM f
-UNION ALL SELECT 'W-R7', 'Night work or shift > 12 h on live hydrocarbons', live_hydrocarbon AND (night_work OR duration_hours > 12),
-       concat('Night work: ', night_work, ', duration ', duration_hours, ' h, live hydrocarbon: ', live_hydrocarbon) FROM f
-UNION ALL SELECT 'AUTHORITY',
-       CASE WHEN sce_impairment IS NOT NULL OR (environment = 'Offshore' AND work_type = 'Hot Work') THEN 'Operations Manager'
-            WHEN work_type IN ('Confined Space Entry', 'Well Intervention') OR process_h2s_ppm > 100 THEN 'Site Manager'
-            WHEN hazardous_area_zone IN ('Zone 1', 'Zone 2') THEN 'Area Authority'
-            ELSE 'Permit Issuer' END,
+WITH r AS (SELECT l.*, m.material, m.operating_psig, m.leaks_5y, m.customers_on_isolation_segment
+           FROM {FQ}.leak_reports l JOIN {FQ}.mains m USING (main_id) WHERE l.report_id = rid),
+f AS (SELECT *,
+        reading_location IN ('Inside building', 'Wall/foundation') AND max_reading_pct_lel > 0 AS g1a,
+        reading_location = 'Confined space' AND max_reading_pct_lel >= 80 AS g1b,
+        gas_ignited OR blowing_gas OR excavation_damage AS g1c,
+        reading_location NOT IN ('Inside building', 'Wall/foundation', 'Confined space') AND max_reading_pct_lel >= 80 AND distance_to_building_ft <= 5 AS g1d,
+        reading_location = 'Confined space' AND max_reading_pct_lel >= 20 AND max_reading_pct_lel < 80 AS g2a,
+        reading_location = 'Under paving' AND max_reading_pct_lel >= 40 AS g2b,
+        reading_location NOT IN ('Inside building', 'Wall/foundation', 'Confined space') AND max_reading_pct_lel > 0 AND distance_to_building_ft <= 15
+          AND NOT (max_reading_pct_lel >= 80 AND distance_to_building_ft <= 5) AS g2c,
+        operating_psig > 60 AS g2d,
+        coalesce(sensitive_site_distance_ft <= 300, false) AS p1,
+        material IN ('Cast iron', 'Bare steel') AS p2,
+        leaks_5y >= 3 AS p3,
+        customers_on_isolation_segment > 500 AS p4
+      FROM r)
+SELECT 'L-G1A', 'Gas inside a building or in a wall / foundation', g1a, concat('Reading location: ', reading_location, ', ', max_reading_pct_lel, '% LEL') FROM f
+UNION ALL SELECT 'L-G1B', 'Confined space at or above 80% LEL', g1b, concat(reading_location, ', ', max_reading_pct_lel, '% LEL') FROM f
+UNION ALL SELECT 'L-G1C', 'Ignited, blowing gas or excavation damage', g1c,
+       concat('Ignited: ', gas_ignited, ', blowing/audible: ', blowing_gas, ', excavation damage: ', excavation_damage) FROM f
+UNION ALL SELECT 'L-G1D', 'At or above 80% LEL within 5 ft of a building', g1d,
+       concat(max_reading_pct_lel, '% LEL, ', distance_to_building_ft, ' ft from a building') FROM f
+UNION ALL SELECT 'L-G2A', 'Confined space 20-80% LEL', g2a, concat(reading_location, ', ', max_reading_pct_lel, '% LEL') FROM f
+UNION ALL SELECT 'L-G2B', 'Under paving at or above 40% LEL', g2b, concat(reading_location, ', ', max_reading_pct_lel, '% LEL') FROM f
+UNION ALL SELECT 'L-G2C', 'Reading within 15 ft of a building', g2c,
+       concat(max_reading_pct_lel, '% LEL, ', distance_to_building_ft, ' ft from a building (', reading_location, ')') FROM f
+UNION ALL SELECT 'L-G2D', 'Leak on a main above 60 psig', g2d, concat('Main ', main_id, ' operates at ', operating_psig, ' psig') FROM f
+UNION ALL SELECT 'L-P1', 'Sensitive site within 300 ft', p1,
+       coalesce(concat(sensitive_site, ' at ', sensitive_site_distance_ft, ' ft'), 'No sensitive site recorded nearby') FROM f
+UNION ALL SELECT 'L-P2', 'Cast iron or bare steel main', p2, concat('Main ', main_id, ' material: ', material) FROM f
+UNION ALL SELECT 'L-P3', '3+ leaks on the main in 5 years', p3, concat('Main ', main_id, ': ', leaks_5y, ' leaks in 5 years') FROM f
+UNION ALL SELECT 'L-P4', 'Isolation would interrupt > 500 customers', p4,
+       concat(customers_on_isolation_segment, ' customers on the isolation segment of ', main_id) FROM f
+UNION ALL SELECT 'L-P5', 'Main condition grade D/E or open Critical recommendation', CAST(NULL AS BOOLEAN),
+       concat('MANUAL CHECK: read the latest condition assessment for main ', main_id) FROM f
+UNION ALL SELECT 'PRELIMINARY',
+       CASE WHEN g1a OR g1b OR g1c OR g1d THEN 'Grade 1' WHEN g2a OR g2b OR g2c OR g2d OR p1 OR p2 OR p3 OR p4 THEN 'Grade 2' ELSE 'Grade 3' END,
        CAST(NULL AS BOOLEAN),
-       concat('Authority by PTW Standard section 2: ', environment, ', ', work_type, ', ', hazardous_area_zone, ', H2S ', process_h2s_ppm, ' ppm, SCE: ',
-              coalesce(sce_impairment, 'none'))
+       'Grade from the deterministic rules only (section 5). L-P5 from the condition assessment can still upgrade a Grade 3 to Grade 2.'
 FROM f
 """)
-print("  ptw_check() function")
+print("  leak_grade_check() function")
 
 # ----------------------------------------------------------------------------------------------- evaluation set (ground truth)
 EVAL = [
-    ("PTW-26-0101", "Escalate", ["W-R1"], "Site Manager"),
-    ("PTW-26-0102", "Approve", [], "Area Authority"),
-    ("PTW-26-0103", "Escalate", ["W-R1", "W-R4"], "Operations Manager"),
-    ("PTW-26-0104", "Escalate", ["W-R2"], "Site Manager"),
-    ("PTW-26-0105", "Reject", ["W-D1"], "Not applicable (reject)"),
-    ("PTW-26-0106", "Escalate", ["W-R3", "W-R7"], "Site Manager"),
-    ("PTW-26-0107", "Escalate", ["W-R6"], "Site Manager"),
-    ("PTW-26-0108", "Escalate", ["W-R5"], "Site Manager"),
-    ("PTW-26-0109", "Reject", ["W-D2"], "Not applicable (reject)"),
-    ("PTW-26-0110", "Escalate", ["W-R3"], "Site Manager"),
-    ("PTW-26-0111", "Approve", [], "Permit Issuer"),
-    ("PTW-26-0112", "Approve", [], "Permit Issuer"),
-    ("PTW-26-0113", "Escalate", ["W-R4"], "Operations Manager"),
-    ("PTW-26-0114", "Reject", ["W-D1", "W-R1"], "Not applicable (reject)"),
+    ("LK-26-0101", "Grade 1", ["L-G1A", "L-P2", "L-P3"], "On-call Supervisor", "Immediate"),
+    ("LK-26-0102", "Grade 3", [], "Leak Survey Technician", "Re-evaluate within 12 months"),
+    ("LK-26-0103", "Grade 2", ["L-G2A"], "Leak Program Coordinator", "Repair within 90 days"),
+    ("LK-26-0104", "Grade 1", ["L-G1C", "L-G1D"], "On-call Supervisor", "Immediate"),
+    ("LK-26-0105", "Grade 2", ["L-G2B", "L-P1"], "Distribution Engineer", "Repair within 14 days"),
+    ("LK-26-0106", "Grade 1", ["L-G1C", "L-G2D", "L-P4"], "Operations Manager", "Immediate"),
+    ("LK-26-0107", "Grade 2", ["L-P5"], "Distribution Engineer", "Repair within 14 days"),
+    ("LK-26-0108", "Grade 2", ["L-G2A"], "Leak Program Coordinator", "Repair within 90 days"),
+    ("LK-26-0109", "Grade 1", ["L-G1D", "L-P1"], "Operations Manager", "Immediate"),
+    ("LK-26-0110", "Grade 2", ["L-G2C"], "Leak Program Coordinator", "Repair within 90 days"),
+    ("LK-26-0111", "Grade 2", ["L-P2", "L-P3"], "Distribution Engineer", "Repair within 14 days"),
+    ("LK-26-0112", "Grade 3", [], "Leak Survey Technician", "Re-evaluate within 12 months"),
+    ("LK-26-0113", "Grade 2", ["L-G2D"], "Leak Program Coordinator", "Repair within 90 days"),
+    ("LK-26-0114", "Grade 1", ["L-G1A", "L-P4"], "Operations Manager", "Immediate"),
 ]
-titles = {p[0]: p[4] for p in P}
-create_table("ptw_eval_set", "permit_id STRING, request STRING, expected_decision STRING, expected_triggers ARRAY<STRING>, expected_approver STRING",
-             [], "Evaluation set: permits with the expected review outcome (ground truth from HSE reviewers)")
-values = ",\n".join(f"({lit(pid)}, {lit(f'Review permit {pid} ({titles[pid]}) and recommend a decision.')}, {lit(d)}, "
-                    f"array({', '.join(lit(t) for t in trig)}), {lit(appr)})" for pid, d, trig, appr in EVAL)
-sql(f"INSERT INTO {FQ}.ptw_eval_set VALUES {values}")
-print(f"  ptw_eval_set: {len(EVAL)} rows")
+addresses = {r[0]: r[4] for r in R}
+create_table("leak_eval_set", "report_id STRING, request STRING, expected_grade STRING, expected_triggers ARRAY<STRING>, expected_approver STRING, "
+                              "expected_response STRING", [], "Evaluation set: leak reports with the expected triage outcome (ground truth from leak specialists)")
+values = ",\n".join(f"({lit(rid)}, {lit(f'Triage leak report {rid} ({addresses[rid]}) and recommend a grade.')}, {lit(g)}, "
+                    f"array({', '.join(lit(t) for t in trig)}), {lit(appr)}, {lit(resp)})" for rid, g, trig, appr, resp in EVAL)
+sql(f"INSERT INTO {FQ}.leak_eval_set VALUES {values}")
+print(f"  leak_eval_set: {len(EVAL)} rows")
 
 # sanity check: the governed function agrees with the ground truth for every deterministic rule
-for pid, dec, trig, appr in EVAL:
-    r = sql(f"SELECT rule_id, rule_name, triggered FROM {FQ}.ptw_check('{pid}')")
-    rows = r.result.data_array
+for rid, grade, trig, appr, resp in EVAL:
+    rows = sql(f"SELECT rule_id, rule_name, triggered FROM {FQ}.leak_grade_check('{rid}')").result.data_array
     got = sorted(x[0] for x in rows if x[2] == "true")
-    exp = sorted(t for t in trig if t != "W-R6")
-    auth = next(x[1] for x in rows if x[0] == "AUTHORITY")
-    flag = "OK " if got == exp else "MISMATCH"
-    print(f"  {flag} {pid}: triggered={got} authority={auth} (expected {exp}, {appr})")
+    exp = sorted(t for t in trig if t != "L-P5")
+    prelim = next(x[1] for x in rows if x[0] == "PRELIMINARY")
+    exp_prelim = "Grade 3" if trig == ["L-P5"] else grade
+    flag = "OK " if got == exp and prelim == exp_prelim else "MISMATCH"
+    print(f"  {flag} {rid}: triggered={got} preliminary={prelim} (expected {exp}, {exp_prelim}; final {grade}, {appr})")
