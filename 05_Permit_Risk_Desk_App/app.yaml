@@ -1,0 +1,23 @@
+command: ["sh", "-c", "python warmup.py; exec streamlit run app.py --server.headless true"]
+env:
+  - name: MLFLOW_TRACKING_URI
+    value: "databricks"
+  - name: MLFLOW_EXPERIMENT_ID
+    valueFrom: "experiment"
+  - name: OG_WAREHOUSE_ID
+    valueFrom: "sql-warehouse"
+  - name: OG_GENIE_SPACE_ID
+    valueFrom: "genie-space"
+  - name: OG_CATALOG
+    value: "YOUR_CATALOG"
+  - name: OG_SCHEMA
+    value: "og_permit_desk"
+  # Lakebase memory (the 'postgres' app resource gives the app's service principal a Postgres role on this branch)
+  - name: OG_LAKEBASE_PROJECT
+    value: "og-permit-desk-memory"
+  - name: OG_LAKEBASE_BRANCH
+    value: "production"
+  - name: OG_MEMORY_SCHEMA
+    value: "agent_memory"
+  - name: MLFLOW_DISABLE_AGENT_HINT
+    value: "1"

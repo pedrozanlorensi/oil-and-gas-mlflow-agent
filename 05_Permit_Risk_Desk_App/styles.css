@@ -1,0 +1,63 @@
+/* Permit Risk Desk - custom styling (Databricks palette: navy #1B3139, lava #FF3621, oat #F9F7F4) */
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&display=swap');
+
+html, body, [class*="css"], .stMarkdown, .stText, button, input, textarea { font-family: 'DM Sans', sans-serif !important; }
+.stApp { background: #F9F7F4; }
+header[data-testid="stHeader"] { background: transparent; }
+.block-container { padding-top: 1.4rem; max-width: 1250px; }
+
+section[data-testid="stSidebar"] { background: #1B3139; }
+section[data-testid="stSidebar"] * { color: #EEEDE9 !important; }
+section[data-testid="stSidebar"] .stRadio label, section[data-testid="stSidebar"] .stSelectbox label { font-weight: 700; }
+section[data-testid="stSidebar"] div[data-baseweb="select"] * { color: #1B3139 !important; }
+
+.rd-hero { background: linear-gradient(100deg, #1B3139 0%, #24434E 70%, #2C5361 100%); border-radius: 14px; padding: 18px 24px; margin-bottom: 18px; }
+.rd-hero h1 { color: #FFFFFF; font-size: 1.75rem; margin: 0; font-weight: 700; letter-spacing: -0.3px; }
+.rd-hero p { color: #C9D3D6; margin: 4px 0 0 0; font-size: 0.95rem; }
+.rd-hero .rd-pills span { display: inline-block; background: rgba(255,255,255,0.10); color: #FFFFFF; border: 1px solid rgba(255,255,255,0.18);
+  border-radius: 999px; padding: 2px 10px; margin: 8px 6px 0 0; font-size: 0.78rem; }
+
+.rd-card { background: #FFFFFF; border: 1px solid #E4E1DA; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; box-shadow: 0 1px 2px rgba(27,49,57,0.05); }
+.rd-card h3 { margin: 0 0 6px 0; font-size: 1.15rem; color: #1B3139; }
+.rd-muted { color: #5A6F77; font-size: 0.88rem; }
+.rd-kpis { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
+.rd-kpi { flex: 1 1 140px; background: #F5F3EF; border-radius: 10px; padding: 10px 12px; }
+.rd-kpi .k { color: #5A6F77; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.4px; }
+.rd-kpi .v { color: #1B3139; font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
+
+.rd-decision { border-radius: 12px; padding: 16px 20px; margin-bottom: 14px; color: #FFFFFF; }
+.rd-decision .label { font-size: 0.8rem; opacity: 0.85; text-transform: uppercase; letter-spacing: 0.6px; }
+.rd-decision .value { font-size: 1.9rem; font-weight: 700; line-height: 1.2; }
+.rd-decision .sub { font-size: 0.95rem; opacity: 0.92; margin-top: 4px; }
+.rd-Approve { background: linear-gradient(100deg, #00875A, #00A972); }
+.rd-Escalate { background: linear-gradient(100deg, #C77700, #FFAB00); }
+.rd-Reject { background: linear-gradient(100deg, #98102A, #FF3621); }
+
+.rd-chip { display: inline-block; border-radius: 8px; padding: 4px 10px; margin: 0 6px 6px 0; font-size: 0.82rem; font-weight: 700;
+  background: #FFF1EE; color: #98102A; border: 1px solid #FFC9BF; }
+.rd-chip.ok { background: #EAF7F1; color: #00704A; border-color: #BFE7D4; }
+.rd-section-title { color: #1B3139; font-weight: 700; font-size: 0.95rem; margin: 6px 0 6px 0; }
+.rd-list li { margin-bottom: 4px; }
+.rd-step { font-size: 0.88rem; color: #1B3139; padding: 2px 0; }
+.rd-step code { background: #F0EEE8; color: #98102A; padding: 1px 6px; border-radius: 5px; font-size: 0.8rem; }
+.rd-footer { color: #8A9AA0; font-size: 0.78rem; margin-top: 28px; text-align: center; }
+
+div.stButton > button[kind="primary"] { background: #FF3621; border: 0; border-radius: 9px; font-weight: 700; }
+div.stButton > button[kind="primary"]:hover { background: #E02D1A; }
+.rd-decision code { background: rgba(255,255,255,0.18); color: #FFFFFF; padding: 1px 6px; border-radius: 5px; font-size: 0.75rem; }
+.rd-mem { background: #EEF4FF; color: #1B3A6B; border-radius: 6px; padding: 1px 6px; }
+
+/* chat layout */
+.block-container { max-width: 1000px; }
+.rd-hero { padding: 14px 20px; }
+.rd-hero h1 { font-size: 1.45rem; }
+section[data-testid="stSidebar"] div.stButton > button { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 8px; text-align: left; justify-content: flex-start; font-weight: 500; }
+section[data-testid="stSidebar"] div.stButton > button:hover { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.3); }
+section[data-testid="stSidebar"] div.stButton > button[kind="primary"] { background: #FF3621; border-color: #FF3621; }
+section[data-testid="stSidebar"] details { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.14) !important; }
+div[data-testid="stChatMessage"] { background: #FFFFFF; border: 1px solid #E4E1DA; border-radius: 12px; padding: 10px 14px; }
+div[data-testid="stChatMessage"]:has(div[data-testid="stChatMessageAvatarUser"]) { background: #F5F3EF; }
+.rd-decision { padding: 12px 16px; margin-bottom: 10px; }
+.rd-decision .value { font-size: 1.5rem; }
+div.stButton > button { border-radius: 9px; }
