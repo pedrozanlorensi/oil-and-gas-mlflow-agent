@@ -11,15 +11,19 @@ Memory (Lakebase Postgres, autoscaling project):
   short-term : LangGraph checkpointer (CheckpointSaver) -> every conversation survives restarts
   long-term  : LangGraph store (DatabricksStore, pgvector + GTE embeddings) with namespaces
                  ("facility", <id>)  lessons learned at a site (from supervisors, or the agent when asked to remember)
-                 ("user", <email>)   reviewer preferences (memo style, language, ...)
+                 ("user", <user key>) reviewer preferences (memo style, language, ...), private to the reviewer
                  ("reviews", <id>)   log of past reviews of a permit (thread id, decision, approver)
-                 ("threads", <user>) the reviewer's conversations (for the app sidebar)
+
+Isolation: every conversation has an owner (table conversation_owners). Lakebase row-level security, keyed on a hash of the
+reviewer's e-mail, only lets a reviewer read their own conversations and private memories; facility lessons and the review log
+are shared on purpose. Conversations expire after OG_CONVERSATION_TTL_DAYS without activity. E-mails are masked in MLflow traces.
 
 Runs the same way in a notebook, a Databricks App and MLflow (models-from-code via ResponsesAgent).
 """
 from __future__ import annotations
 
-import json, os, re, uuid
+import contextvars, hashlib, json, os, re, uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from operator import add
 from typing import Annotated, Any, Literal, Optional, TypedDict
@@ -97,19 +101,80 @@ def run_sql(statement: str, params: dict | None = None) -> list[dict]:
     return [dict(zip(cols, row)) for row in (r.result.data_array or [])] if r.result else []
 
 
-# ----------------------------------------------------------------------------- Lakebase memory
+# ----------------------------------------------------------------------------- Lakebase memory, with per-user isolation
+# Who is acting is set per request (send / stream / get_thread / the app) in a context variable. Every Lakebase connection
+# used by the checkpointer and the store sends it to Postgres (set_config('og.user_key', ...)), where row-level security policies
+# (setup_security) only return that user's conversations and private memories.
+_CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("og_user_key", default="")
+_MAINTENANCE: contextvars.ContextVar[bool] = contextvars.ContextVar("og_maintenance", default=False)
+CONVERSATION_TTL_DAYS = int(os.environ.get("OG_CONVERSATION_TTL_DAYS", "90"))
+_IDENTITY_SQL = "SELECT set_config('og.user_key', %s, false), set_config('og.maintenance', %s, false)"
 _store = None
 _checkpointer = None
+_LOCAL_OWNERS: dict[str, dict] = {}     # ownership registry when Lakebase is disabled (OG_LAKEBASE_PROJECT="")
+
+
+class ConversationAccessError(PermissionError):
+    """Raised when a user tries to open, continue or delete a conversation that is not theirs."""
+
+
+def user_key(user_id: str) -> str:
+    """Stable, non-reversible key for a user: SHA-256 of the normalised e-mail. Used for namespaces, ownership and traces."""
+    norm = (user_id or "anonymous").strip().lower()
+    return "u_" + hashlib.sha256(norm.encode()).hexdigest()[:32]
+
+
+def user_ns(user_id: str) -> tuple:
+    """Store namespace for a reviewer's private memories (preferences)."""
+    return ("user", user_key(user_id))
+
+
+@contextmanager
+def as_user(user_id: str):
+    """Run the block as this user: Lakebase row-level security only shows their conversations and private memories."""
+    token = _CURRENT_USER.set(user_key(user_id))
+    try:
+        yield
+    finally:
+        _CURRENT_USER.reset(token)
+
+
+@contextmanager
+def _maintenance():
+    """Retention jobs only: lets the row-level security policies see every user's conversations."""
+    token = _MAINTENANCE.set(True)
+    try:
+        yield
+    finally:
+        _MAINTENANCE.reset(token)
+
+
+def _identity_params() -> tuple:
+    return (_CURRENT_USER.get(), "on" if _MAINTENANCE.get() else "off")
+
+
+def _bind(config: RunnableConfig | None) -> None:
+    """Inside graph nodes and tools: make sure the acting user is set, even if a worker thread lost the context."""
+    _CURRENT_USER.set(user_key(_user(config)))
 
 
 def memory_store():
-    """Long-term memory: LangGraph store on Lakebase with semantic search (pgvector + GTE embeddings)."""
+    """Long-term memory: LangGraph store on Lakebase with semantic search (pgvector + GTE embeddings), user-scoped connections."""
     global _store
     if _store is None:
         if LAKEBASE_PROJECT:
             from databricks_langchain import DatabricksStore
-            _store = DatabricksStore(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA,
-                                     embedding_endpoint=EMBEDDING_ENDPOINT, embedding_dims=EMBEDDING_DIMS, embedding_fields=["note"])
+            from langgraph.store.postgres import PostgresStore
+
+            class _UserScopedStore(DatabricksStore):
+                def _with_store(self, fn, *args, **kwargs):
+                    with self._lakebase.connection() as conn:
+                        conn.execute(_IDENTITY_SQL, _identity_params())
+                        store = PostgresStore(conn=conn, index=self.index_config) if self.index_config is not None else PostgresStore(conn=conn)
+                        return fn(store, *args, **kwargs)
+
+            _store = _UserScopedStore(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA,
+                                      embedding_endpoint=EMBEDDING_ENDPOINT, embedding_dims=EMBEDDING_DIMS, embedding_fields=["note"])
         else:
             from langgraph.store.memory import InMemoryStore
             _store = InMemoryStore()
@@ -119,17 +184,218 @@ def memory_store():
 
 
 def checkpointer():
-    """Short-term memory: LangGraph checkpointer on Lakebase (one thread per review + its follow-up chat)."""
+    """Short-term memory: LangGraph checkpointer on Lakebase (one thread per conversation), user-scoped connections."""
     global _checkpointer
     if _checkpointer is None:
         if LAKEBASE_PROJECT:
             from databricks_langchain import CheckpointSaver
-            _checkpointer = CheckpointSaver(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA)
+
+            class _UserScopedCheckpointSaver(CheckpointSaver):
+                @contextmanager
+                def _cursor(self, *, pipeline: bool = False):
+                    with super()._cursor(pipeline=pipeline) as cur:
+                        cur.execute(_IDENTITY_SQL, _identity_params())
+                        yield cur
+
+            _checkpointer = _UserScopedCheckpointSaver(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA)
             _checkpointer.setup()
         else:
             from langgraph.checkpoint.memory import InMemorySaver
             _checkpointer = InMemorySaver()
     return _checkpointer
+
+
+@contextmanager
+def _db():
+    """A Lakebase connection that carries the acting user's identity (for row-level security)."""
+    with memory_store()._lakebase.connection() as conn:
+        conn.execute(_IDENTITY_SQL, _identity_params())
+        yield conn
+
+
+def _t(name: str) -> str:
+    """Schema-qualified, quoted table name in the memory schema."""
+    return f'"{MEMORY_SCHEMA}"."{name}"'
+
+
+def setup_security() -> None:
+    """Create the conversation ownership table and force row-level security on every memory table. Idempotent.
+    Must run as the tables' owner (the app's service principal, at app start), after the checkpointer and store are set up."""
+    if not LAKEBASE_PROJECT:
+        return
+    checkpointer(), memory_store()
+    me = "current_setting('og.user_key', true)"
+    maint = "coalesce(current_setting('og.maintenance', true), '') = 'on'"
+    owns_thread = f"thread_id IN (SELECT o.thread_id FROM {_t('conversation_owners')} o WHERE o.owner_key = {me})"
+    private_ok = (f"((prefix NOT LIKE 'user.%' AND prefix NOT LIKE 'threads.%') "
+                  f"OR prefix = 'user.' || {me} OR prefix = 'threads.' || {me})")
+    policies = {
+        "conversation_owners": f"owner_key = {me} OR {maint}",
+        "checkpoints": f"{owns_thread} OR {maint}",
+        "checkpoint_writes": f"{owns_thread} OR {maint}",
+        "checkpoint_blobs": f"{owns_thread} OR {maint}",
+        "store": f"{private_ok} OR {maint}",
+        "store_vectors": f"{private_ok} OR {maint}",
+    }
+    with _db() as conn:
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {_t('conversation_owners')} (
+            thread_id text PRIMARY KEY, owner_key text NOT NULL, title text,
+            created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())""")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS conversation_owners_owner_idx ON {_t('conversation_owners')} (owner_key, updated_at DESC)")
+        for table, rule in policies.items():
+            conn.execute(f"ALTER TABLE {_t(table)} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {_t(table)} FORCE ROW LEVEL SECURITY")     # applies to the table owner (the app) too
+            conn.execute(f"DROP POLICY IF EXISTS og_isolation ON {_t(table)}")
+            conn.execute(f"CREATE POLICY og_isolation ON {_t(table)} FOR ALL USING ({rule}) WITH CHECK ({rule})")
+
+
+def claim_conversation(thread_id: str, user_id: str, title: str = "") -> None:
+    """Make sure a conversation belongs to this user: claim it if it is new, refuse it if it is someone else's."""
+    key = user_key(user_id)
+    if not LAKEBASE_PROJECT:
+        row = _LOCAL_OWNERS.setdefault(thread_id, {"owner_key": key, "title": title[:120], "created_at": _now(), "updated_at": _now()})
+        if row["owner_key"] != key:
+            raise ConversationAccessError("This conversation belongs to another user.")
+        return
+    with as_user(user_id), _db() as conn:
+        conn.execute(f"INSERT INTO {_t('conversation_owners')} (thread_id, owner_key, title) VALUES (%s, %s, %s) "
+                     "ON CONFLICT (thread_id) DO NOTHING", (thread_id, key, title[:120]))
+        row = conn.execute(f"SELECT owner_key FROM {_t('conversation_owners')} WHERE thread_id = %s", (thread_id,)).fetchone()
+    if not row or row["owner_key"] != key:      # invisible under row-level security, or (for admins) owned by someone else
+        raise ConversationAccessError("This conversation belongs to another user.")
+
+
+def owns_conversation(thread_id: str, user_id: str) -> bool:
+    key = user_key(user_id)
+    if not LAKEBASE_PROJECT:
+        return _LOCAL_OWNERS.get(thread_id, {}).get("owner_key") == key
+    with as_user(user_id), _db() as conn:
+        row = conn.execute(f"SELECT 1 FROM {_t('conversation_owners')} WHERE thread_id = %s AND owner_key = %s", (thread_id, key)).fetchone()
+    return row is not None
+
+
+def touch_conversation(thread_id: str, user_id: str) -> None:
+    if not LAKEBASE_PROJECT:
+        _LOCAL_OWNERS.get(thread_id, {})["updated_at"] = _now()
+        return
+    with as_user(user_id), _db() as conn:
+        conn.execute(f"UPDATE {_t('conversation_owners')} SET updated_at = now() WHERE thread_id = %s AND owner_key = %s",
+                     (thread_id, user_key(user_id)))
+
+
+def list_conversations(user_id: str, limit: int = 30) -> list[dict]:
+    """The user's own conversations, newest first (for the app sidebar)."""
+    key = user_key(user_id)
+    if not LAKEBASE_PROJECT:
+        rows = [{"thread_id": t, **v} for t, v in _LOCAL_OWNERS.items() if v["owner_key"] == key]
+        return sorted(rows, key=lambda r: r["updated_at"], reverse=True)[:limit]
+    with as_user(user_id), _db() as conn:
+        rows = conn.execute(f"SELECT thread_id, title, created_at, updated_at FROM {_t('conversation_owners')} "
+                            "WHERE owner_key = %s ORDER BY updated_at DESC LIMIT %s", (key, limit)).fetchall()
+    return [{**r, "updated_at": r["updated_at"].strftime("%Y-%m-%d %H:%M UTC")} for r in rows]
+
+
+def delete_conversation(thread_id: str, user_id: str) -> None:
+    """Delete one of the user's conversations: every checkpoint and the ownership record. Past review-log entries are kept (audit)."""
+    if not owns_conversation(thread_id, user_id):
+        raise ConversationAccessError("This conversation belongs to another user.")
+    with as_user(user_id):
+        checkpointer().delete_thread(thread_id)
+        if not LAKEBASE_PROJECT:
+            _LOCAL_OWNERS.pop(thread_id, None)
+            return
+        with _db() as conn:
+            conn.execute(f"DELETE FROM {_t('conversation_owners')} WHERE thread_id = %s AND owner_key = %s", (thread_id, user_key(user_id)))
+
+
+def purge_expired_conversations(days: int = CONVERSATION_TTL_DAYS) -> int:
+    """Retention: delete every conversation with no activity for `days` days. Returns how many were deleted."""
+    if not LAKEBASE_PROJECT or days <= 0:
+        return 0
+    with _maintenance(), _db() as conn:
+        ids = [r["thread_id"] for r in conn.execute(
+            f"SELECT thread_id FROM {_t('conversation_owners')} WHERE updated_at < now() - make_interval(days => %s)", (days,)).fetchall()]
+        if ids:
+            for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints", "conversation_owners"):
+                conn.execute(f"DELETE FROM {_t(table)} WHERE thread_id = ANY(%s)", (ids,))
+    return len(ids)
+
+
+def rls_self_test() -> dict:
+    """Prove that row-level security isolates users, running as the current Lakebase identity (the app at start-up).
+    Uses two throwaway users and removes everything it creates. Skipped for roles that bypass RLS (workspace admins)."""
+    if not LAKEBASE_PROJECT:
+        return {"skipped": "Lakebase disabled"}
+    with _db() as conn:
+        if conn.execute("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user").fetchone()["rolbypassrls"]:
+            return {"skipped": "this role bypasses row-level security (admin); run the self-test as the app"}
+    from langgraph.checkpoint.base import empty_checkpoint
+    a, b = "rls-selftest-a@example.invalid", "rls-selftest-b@example.invalid"
+    tid = f"rls-selftest-{uuid.uuid4().hex[:8]}"
+    cfg = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
+    checks = {}
+    try:
+        with as_user(a):
+            claim_conversation(tid, a, "self-test")
+            checkpointer().put(cfg, empty_checkpoint(), {"source": "input", "step": -1, "writes": {}}, {})
+            memory_store().put(user_ns(a), "selftest", {"note": "private preference of user A"})
+            checks["owner_sees_own_conversation"] = checkpointer().get_tuple(cfg) is not None
+        with as_user(b):
+            checks["other_user_cannot_read_conversation"] = checkpointer().get_tuple(cfg) is None
+            checks["other_user_cannot_list_it"] = all(c["thread_id"] != tid for c in list_conversations(b))
+            with _db() as conn:
+                checks["other_user_cannot_see_owner_row"] = conn.execute(
+                    f"SELECT count(*) AS n FROM {_t('conversation_owners')} WHERE thread_id = %s", (tid,)).fetchone()["n"] == 0
+            try:
+                claim_conversation(tid, b)
+                checks["other_user_cannot_take_over"] = False
+            except ConversationAccessError:
+                checks["other_user_cannot_take_over"] = True
+            checks["other_user_cannot_read_private_memory"] = memory_store().get(user_ns(a), "selftest") is None
+            try:
+                memory_store().put(user_ns(a), "intrusion", {"note": "written by user B"})
+                checks["other_user_cannot_write_private_memory"] = False
+            except Exception:
+                checks["other_user_cannot_write_private_memory"] = True
+    finally:
+        with _maintenance(), _db() as conn:
+            for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints", "conversation_owners"):
+                conn.execute(f"DELETE FROM {_t(table)} WHERE thread_id = %s", (tid,))
+            for t in ("store_vectors", "store"):
+                conn.execute(f"DELETE FROM {_t(t)} WHERE prefix IN (%s, %s)", (".".join(user_ns(a)), ".".join(user_ns(b))))
+    checks["passed"] = all(checks.values())
+    return checks
+
+
+# ----------------------------------------------------------------------------- trace hygiene
+# OG_TRACE_REDACTION: "emails" (default) masks e-mail addresses in every span; "content" also replaces all message text with
+# [redacted] (the trace keeps its structure, timings and tool names); "off" logs everything.
+TRACE_REDACTION = os.environ.get("OG_TRACE_REDACTION", "emails").lower()
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _mask(value, mode: str):
+    if isinstance(value, str):
+        return "[redacted]" if mode == "content" else _EMAIL_RE.sub("[email]", value)
+    if isinstance(value, dict):
+        return {k: _mask(v, mode) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask(v, mode) for v in value]
+    return value
+
+
+def _redact_span(span) -> None:
+    if span.inputs is not None:
+        span.set_inputs(_mask(span.inputs, TRACE_REDACTION))
+    if span.outputs is not None:
+        span.set_outputs(_mask(span.outputs, TRACE_REDACTION))
+    for k, v in list((span.attributes or {}).items()):
+        if not k.startswith("mlflow.span") and isinstance(v, (str, dict, list)) and _EMAIL_RE.search(json.dumps(v, default=str)):
+            span.set_attribute(k, _mask(v, "emails"))
+
+
+if TRACE_REDACTION in ("emails", "content"):
+    mlflow.tracing.configure(span_processors=[_redact_span])
 
 
 def _now() -> str:
@@ -283,6 +549,7 @@ def recall_memories(query: str, scope: Literal["facility", "user", "both"], stat
                     config: RunnableConfig, facility_id: Optional[str] = None) -> str:
     """Search long-term memory in Lakebase: lessons learned at a facility ('facility') and the current reviewer's saved preferences
     ('user'). facility_id defaults to the facility of the permit under review (codes: GP1, CS07, HA, WP12, PL3, TF2)."""
+    _bind(config)
     out = []
     fac = facility_id or state.get("facility_id")
     if scope in ("facility", "both") and fac:
@@ -299,6 +566,7 @@ def save_memory(note: str, scope: Literal["facility", "user"], state: Annotated[
     scope='facility' for a lasting fact or lesson about a site that future reviews should consider (facility_id defaults to the permit
     under review; codes GP1, CS07, HA, WP12, PL3, TF2). Write one self-contained sentence. Only call this when the user asks you to remember
     something or states a lasting preference or site fact."""
+    _bind(config)
     uid = _user(config)
     if scope == "facility":
         fac = facility_id or state.get("facility_id")
@@ -312,28 +580,6 @@ def save_memory(note: str, scope: Literal["facility", "user"], state: Annotated[
 
 def _user(config: RunnableConfig | None) -> str:
     return ((config or {}).get("configurable") or {}).get("user_id") or "anonymous"
-
-
-def user_ns(user_id: str) -> tuple:
-    """Store namespace for a reviewer. LangGraph namespace labels cannot contain '.', so e-mails are sanitized."""
-    return ("user", user_key(user_id))
-
-
-def user_key(user_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_@-]", "_", user_id or "anonymous")
-
-
-def save_thread(user_id: str, thread_id: str, title: str) -> None:
-    """Index of a reviewer's conversations (for the app sidebar), in the Lakebase store."""
-    ns = ("threads", user_key(user_id))
-    old = memory_store().get(ns, thread_id)
-    created = old.value.get("created_at") if old else _now()
-    memory_store().put(ns, thread_id, {"note": title, "title": title, "created_at": created, "updated_at": _now()}, index=False)
-
-
-def list_threads(user_id: str, limit: int = 30) -> list[dict]:
-    items = memory_store().search(("threads", user_key(user_id)), limit=limit)
-    return sorted(({"thread_id": i.key, **i.value} for i in items), key=lambda r: r.get("updated_at", ""), reverse=True)
 
 
 # ----------------------------------------------------------------------------- output schema
@@ -453,6 +699,7 @@ def build_graph(with_checkpointer: bool = True):
         return "start_chat"
 
     def intake(state: AgentState, config: RunnableConfig):
+        _bind(config)
         request = _text(state["messages"][-1])
         start = len(state["messages"]) - 1
         pid = find_permit_id(request)
@@ -487,6 +734,7 @@ def build_graph(with_checkpointer: bool = True):
         return "tools" if isinstance(last, AIMessage) and last.tool_calls else "decide"
 
     def decide(state: AgentState, config: RunnableConfig):
+        _bind(config)
         ask = HumanMessage(content=("Produce the final permit review recommendation now. Reply with ONE JSON object only, in a ```json block, "
                                     f"that validates against this JSON schema:\n{DECISION_SCHEMA}"))
         msgs = [SystemMessage(content=PROMPTS["decide"])] + _for_decision(state["messages"][state.get("review_start") or 0:]) + [ask]
@@ -560,9 +808,21 @@ def run_config(thread_id: str, user_id: str = "anonymous", save_review: bool = T
 
 
 def send(thread_id: str, message: str, user_id: str = "anonymous", save_review: bool = True) -> dict:
-    """Send one message to a conversation. Returns the assistant's reply: {role, content, decision?}."""
-    out = graph().invoke({"messages": [HumanMessage(content=message)]}, run_config(thread_id, user_id, save_review))
+    """Send one message to one of the user's conversations. Returns the assistant's reply: {role, content, decision?}.
+    Raises ConversationAccessError if the conversation belongs to someone else."""
+    with as_user(user_id):
+        claim_conversation(thread_id, user_id, title=message)
+        out = graph().invoke({"messages": [HumanMessage(content=message)]}, run_config(thread_id, user_id, save_review))
+        touch_conversation(thread_id, user_id)
     return (out.get("chat_log") or [{}])[-1]
+
+
+def stream(thread_id: str, message: str, user_id: str = "anonymous"):
+    """Like send(), but yields LangGraph updates as they happen (used by the app to show progress)."""
+    with as_user(user_id):
+        claim_conversation(thread_id, user_id, title=message)
+        yield from graph().stream({"messages": [HumanMessage(content=message)]}, run_config(thread_id, user_id), stream_mode="updates")
+        touch_conversation(thread_id, user_id)
 
 
 def review_permit(request: str, user_id: str = "anonymous", thread_id: Optional[str] = None, save_review: bool = True) -> dict:
@@ -577,9 +837,13 @@ def chat(thread_id: str, message: str, user_id: str = "anonymous") -> str:
     return send(thread_id, message, user_id).get("content", "")
 
 
-def get_thread(thread_id: str) -> dict:
-    """Current state of a conversation from the Lakebase checkpointer (chat log, latest decision, permit)."""
-    snap = graph().get_state({"configurable": {"thread_id": thread_id}})
+def get_thread(thread_id: str, user_id: str) -> dict:
+    """Current state of one of the user's conversations (chat log, latest decision, permit).
+    Returns {} for a new conversation, and also for someone else's (nothing is revealed about it)."""
+    if not owns_conversation(thread_id, user_id):
+        return {}
+    with as_user(user_id):
+        snap = graph().get_state({"configurable": {"thread_id": thread_id}})
     return dict(snap.values or {})
 
 
@@ -589,12 +853,13 @@ from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse
 
 
 class PermitRiskAgent(ResponsesAgent):
-    """custom_inputs: thread_id (continue a conversation), user_id (memory namespace)."""
+    """custom_inputs: thread_id (continue a conversation). The user comes from the request context (the authenticated caller);
+    custom_inputs.user_id is only a fallback for trusted callers (notebooks, evaluation). Ownership is enforced by send()."""
 
     def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
         ci = request.custom_inputs or {}
         conv = getattr(request.context, "conversation_id", None) if request.context else None
-        user = ci.get("user_id") or (getattr(request.context, "user_id", None) if request.context else None) or "anonymous"
+        user = (getattr(request.context, "user_id", None) if request.context else None) or ci.get("user_id") or "anonymous"
         thread_id = ci.get("thread_id") or conv or f"chat-{uuid.uuid4()}"
         text = " ".join(str(getattr(i, "content", "") or (i.get("content") if isinstance(i, dict) else "")) for i in request.input[-1:])
         reply = send(thread_id, text, user)

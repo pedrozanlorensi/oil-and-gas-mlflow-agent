@@ -73,12 +73,14 @@ print(A.chat(thread_id, "If Integrity approves the fitness-for-service assessmen
 # COMMAND ----------
 
 print(A.chat(thread_id, "Remember that I always want the memo to start with a one-line bottom line, then at most 5 bullet points.", user_id=USER))
-print(A.recall(A.user_ns(USER), "memo format"))
+with A.as_user(USER):                            # private memories: row-level security needs your identity
+    print(A.recall(A.user_ns(USER), "memo format"))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### What is stored in Lakebase? (checkpoints, store items and vectors in schema `agent_memory`)
+# MAGIC ### What is stored in Lakebase? (conversations and their owners, store items and vectors in schema `agent_memory`)
+# MAGIC As the project owner you bypass row-level security (break-glass access); the app only ever sees one reviewer's rows at a time.
 
 # COMMAND ----------
 
@@ -86,7 +88,7 @@ from databricks_ai_bridge.lakebase import LakebasePool
 
 pool = LakebasePool(project=A.LAKEBASE_PROJECT, branch=A.LAKEBASE_BRANCH, workspace_client=A.ws())
 with pool.connection() as c:
-    for t in ["checkpoints", "checkpoint_writes", "store", "store_vectors"]:
+    for t in ["conversation_owners", "checkpoints", "checkpoint_writes", "store", "store_vectors"]:
         print(t, c.execute(f"SELECT count(*) AS n FROM {A.MEMORY_SCHEMA}.{t}").fetchone()["n"])
     display(spark.createDataFrame(c.execute(f"SELECT prefix AS namespace, key, value::text AS value, updated_at FROM {A.MEMORY_SCHEMA}.store "
                                             "ORDER BY updated_at DESC LIMIT 20").fetchall()))
@@ -123,6 +125,6 @@ print(info.model_uri, info.registered_model_version)
 # MAGIC %md
 # MAGIC ### From prototype to production
 # MAGIC - **Interface:** the Streamlit **Databricks App** "Permit Risk Desk" runs this same module, streams the steps, lets reviewers reopen past
-# MAGIC   threads from Lakebase, chat about a review, and turns their comments into facility lessons learned.
+# MAGIC   conversations from Lakebase (only their own), and turns what they ask it to remember into facility lessons learned.
 # MAGIC - **Memory governance:** memories live in a Lakebase project with its own branches (test memory changes on a branch), OAuth roles per app
 # MAGIC   service principal, and can be synced to Unity Catalog for analytics.

@@ -21,3 +21,8 @@ env:
     value: "agent_memory"
   - name: MLFLOW_DISABLE_AGENT_HINT
     value: "1"
+  # Privacy controls
+  - name: OG_CONVERSATION_TTL_DAYS      # conversations are deleted after this many days without activity (0 = keep)
+    value: "90"
+  - name: OG_TRACE_REDACTION            # emails = mask e-mail addresses in traces; content = also hide all message text; off
+    value: "emails"

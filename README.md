@@ -101,7 +101,7 @@ The agent has two kinds of memory, both stored in **Lakebase** (managed Postgres
 | **What it remembers** | Everything in one conversation: messages, tool results, the permit under review, the latest recommendation | Facts that outlive a conversation: site lessons learned, reviewer preferences, past reviews |
 | **Scope** | One conversation (`thread_id`) | Shared across conversations, organised in namespaces |
 | **Built with** | LangGraph `CheckpointSaver` (`databricks-langchain`) | LangGraph `DatabricksStore` (`databricks-langchain`), with pgvector and the `databricks-gte-large-en` embedding model |
-| **Lakebase tables** | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs` | `store` (JSON values), `store_vectors` (embeddings for semantic search) |
+| **Lakebase tables** | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, plus `conversation_owners` (who owns each conversation) | `store` (JSON values), `store_vectors` (embeddings for semantic search) |
 
 ```mermaid
 flowchart LR
@@ -137,12 +137,11 @@ memories **by meaning**: a search for "flange work on the launcher" finds the no
 | Namespace | What is in it | Written by | Read by |
 |---|---|---|---|
 | `("facility", "<site>")`, e.g. `("facility", "PL3")` | Lessons learned at a site | The app on first start (6 seeded lessons); the agent's `save_memory` tool when you ask it to remember a site fact | Every review of a permit at that site (top 5 matches for the permit's work type, title and equipment); the `recall_memories` tool |
-| `("user", "<your email>")` | Your preferences | The agent's `save_memory` tool when you state a preference | Every review you run (top 5); the `recall_memories` tool |
+| `("user", "<your user key>")` | Your preferences (private: only you can read or write them) | The agent's `save_memory` tool when you state a preference | Every review you run (top 5); the `recall_memories` tool |
 | `("reviews", "<permit>")`, e.g. `("reviews", "PTW-26-0107")` | One entry per review: decision, approver, rules, who and when | The agent, after each review | The next review of the same permit (last 3) |
-| `("threads", "<your email>")` | Your conversation list: title, last update (not embedded) | The app, after each message | The app sidebar |
 
-In namespaces, dots in emails become underscores: `jane.doe@company.com` is stored as `jane_doe@company_com`. LangGraph doesn't
-allow dots in namespace labels.
+Your user key is a hash of your email, for example `u_3f9c2a71d04e8b65c1a7e9d2f0b48c16`, so the email itself isn't stored in
+namespaces. Your conversation list is the `conversation_owners` table (see **Privacy** below).
 
 **Example: a site lesson changes a review.** A seeded lesson for the PL3 pipeline, as stored in `agent_memory.store`:
 
@@ -200,8 +199,8 @@ FROM agent_memory.store ORDER BY updated_at DESC;
 -- lessons learned for one site
 SELECT value->>'note' AS lesson FROM agent_memory.store WHERE prefix = 'facility.PL3';
 
--- how many checkpoints each conversation has
-SELECT thread_id, count(*) AS checkpoints FROM agent_memory.checkpoints GROUP BY thread_id ORDER BY 2 DESC;
+-- every conversation, its owner (hashed) and last activity
+SELECT thread_id, owner_key, title, updated_at FROM agent_memory.conversation_owners ORDER BY updated_at DESC;
 ```
 
 Or use the agent module from a notebook:
@@ -209,10 +208,43 @@ Or use the agent module from a notebook:
 ```python
 import permit_risk_agent as A
 
+ME = "you@company.com"
 A.recall(("facility", "PL3"), "flange work on the launcher")            # semantic search in one namespace
-A.remember(("facility", "CS07"), "K-201 needs a second gas tester in winter", "you@company.com")
+A.remember(("facility", "CS07"), "K-201 needs a second gas tester in winter", ME)
+with A.as_user(ME):                                                       # private memories need your identity
+    A.recall(A.user_ns(ME), "memo format")
 A.memory_store().delete(("facility", "CS07"), "<key>")                  # forget one memory
-A.checkpointer().delete_thread("chat-2dc0799711c5")                     # delete a whole conversation
+A.list_conversations(ME)                                                  # your conversations
+A.delete_conversation("chat-2dc0799711c5", ME)                          # delete one of them (owner only)
+```
+
+## Privacy: who can see which conversation
+
+Reviewers can't see each other's conversations or private preferences, and conversations can't get mixed up. Five controls make sure of it.
+
+| Control | How it works |
+|---|---|
+| **1. Every conversation has an owner** | The first message claims a conversation for the signed-in reviewer (table `agent_memory.conversation_owners`). Every later load, message or delete checks that owner first and fails with `ConversationAccessError` otherwise. The Model Serving wrapper goes through the same checks. |
+| **2. A stable, private identity** | The app takes the reviewer from the identity the Databricks Apps proxy adds after workspace sign-in. Without one it refuses the request; there is no shared fallback user. Reviewers are keyed by a SHA-256 hash of their normalised email (`u_3f9c2a71…`). The hash is stable, case-insensitive, never collides like `a.b@…` and `a_b@…` would, and doesn't reveal the email. |
+| **3. Row-level security in Lakebase** | Every memory table has forced Postgres row-level security. Each database connection carries the acting reviewer's key, and the policies only return that reviewer's conversations and private memories. The rules hold even for the app's own database identity, so a bug in the app can't return someone else's rows. |
+| **4. Trace hygiene** | MLflow traces mask every email address (`OG_TRACE_REDACTION=emails`, the default). With `content`, all message text is hidden too, keeping only structure, timings and tool names. Trace tags carry the hashed key, not the email. Only the experiment's owner, workspace admins and the app can read traces. |
+| **5. Retention** | Reviewers can delete a conversation from the sidebar. Conversations with no activity for `OG_CONVERSATION_TTL_DAYS` days (default 90) are deleted automatically when the app starts. |
+
+**What is shared on purpose:** facility lessons learned (team knowledge, with the author recorded) and the review log (who decided what on
+which permit, for audit). These stay visible to every reviewer.
+
+**Who else can see the data:** Lakebase project owners and workspace admins (`databricks_superuser`) bypass row-level security, as
+break-glass access. Limit who gets that role on the Lakebase project.
+
+**Proven at every start:** the app runs an isolation self-test as its own database identity, with two throwaway users. The result
+appears in the app logs:
+
+```
+[warmup] row-level security enabled on conversations and private memories
+[warmup] retention: deleted 0 conversations inactive for 90+ days
+[warmup] isolation self-test: PASSED {'owner_sees_own_conversation': True, 'other_user_cannot_read_conversation': True,
+  'other_user_cannot_list_it': True, 'other_user_cannot_see_owner_row': True, 'other_user_cannot_take_over': True,
+  'other_user_cannot_read_private_memory': True, 'other_user_cannot_write_private_memory': True, 'passed': True}
 ```
 
 ## Set it up in your workspace
