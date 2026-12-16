@@ -59,6 +59,9 @@ LAKEBASE_BRANCH = os.environ.get("GAS_LAKEBASE_BRANCH", "production")
 MEMORY_SCHEMA = os.environ.get("GAS_MEMORY_SCHEMA", "agent_memory")
 EMBEDDING_ENDPOINT = os.environ.get("GAS_EMBEDDING_ENDPOINT", "databricks-gte-large-en")
 EMBEDDING_DIMS = 1024
+for _name, _value in (("GAS_CATALOG", CATALOG), ("GAS_SCHEMA", SCHEMA), ("GAS_MEMORY_SCHEMA", MEMORY_SCHEMA)):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _value):      # these names go into SQL text, so allow plain identifiers only
+        raise ValueError(f"{_name} must be a plain identifier (letters, digits, underscores), got {_value!r}")
 FQ = f"{CATALOG}.{SCHEMA}"
 
 _w: Optional[WorkspaceClient] = None
@@ -84,7 +87,7 @@ def make_llm():
                 yield request
 
         host = ws().config.host.rstrip("/")
-        return ChatOpenAI(model=LLM_MODEL_SERVICE, base_url=f"{host}/ai-gateway/mlflow/v1", api_key="databricks",
+        return ChatOpenAI(model=LLM_MODEL_SERVICE, base_url=f"{host}/ai-gateway/mlflow/v1", api_key="databricks",  # placeholder, not a secret: auth is the Databricks token added per request  # pragma: allowlist secret
                           http_client=httpx.Client(auth=_DatabricksAuth(), timeout=240), max_tokens=16000)
     return ChatDatabricks(endpoint=LLM_ENDPOINT, max_tokens=16000)
 

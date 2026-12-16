@@ -61,3 +61,23 @@ div[data-testid="stChatMessage"]:has(div[data-testid="stChatMessageAvatarUser"])
 .rd-decision { padding: 12px 16px; margin-bottom: 10px; }
 .rd-decision .value { font-size: 1.5rem; }
 div.stButton > button { border-radius: 9px; }
+
+/* sidebar readability: match buttons in any Streamlit version (stBaseButton-* test ids) */
+section[data-testid="stSidebar"] button[data-testid^="stBaseButton"] {
+  background: #2A4752 !important; border: 1px solid #4C6B76 !important; border-radius: 8px;
+  color: #FFFFFF !important; font-weight: 500; justify-content: flex-start; text-align: left; }
+section[data-testid="stSidebar"] button[data-testid^="stBaseButton"] p { color: #FFFFFF !important; }
+section[data-testid="stSidebar"] button[data-testid^="stBaseButton"]:hover { background: #355864 !important; border-color: #7E9BA5 !important; }
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] { background: #FF3621 !important; border-color: #FF3621 !important; font-weight: 700; }
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"]:hover { background: #E02D1A !important; }
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"], section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] * {
+  color: #D5DEE1 !important; opacity: 1 !important; }
+section[data-testid="stSidebar"] details summary, section[data-testid="stSidebar"] details summary * { color: #FFFFFF !important; }
+button[data-testid="stBaseButton-primary"] { background: #FF3621; border: 0; color: #FFFFFF; font-weight: 700; }
+
+/* sidebar sections (the expanders that are always there): dark red header, white text */
+section[data-testid="stSidebar"] details { border-color: #98102A !important; }
+section[data-testid="stSidebar"] details summary { background: #98102A !important; border-radius: 8px; }
+section[data-testid="stSidebar"] details[open] summary { border-radius: 8px 8px 0 0; }
+section[data-testid="stSidebar"] details summary:hover { background: #B3152F !important; }
+section[data-testid="stSidebar"] details summary, section[data-testid="stSidebar"] details summary * { color: #FFFFFF !important; }

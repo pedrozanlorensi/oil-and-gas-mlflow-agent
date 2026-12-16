@@ -4,6 +4,7 @@ Northfield Gas is a fictional gas distribution utility and all data is synthetic
 Chat with the agent: mention a leak report ID to get a structured triage, ask anything else in plain language.
 Every conversation is stored in Lakebase (reopen it from the sidebar), and the agent remembers district lessons and your preferences.
 """
+import html
 import json
 import os
 import uuid
@@ -23,6 +24,11 @@ EXPERIMENT_ID = os.environ.get("MLFLOW_EXPERIMENT_ID")    # from the app's "expe
 mlflow.set_tracking_uri("databricks")
 if EXPERIMENT_ID:
     mlflow.set_experiment(experiment_id=EXPERIMENT_ID)
+
+def esc(x) -> str:
+    """Escape text from the model, tools or memory before it goes into HTML (no markup from data is ever rendered)."""
+    return html.escape(str(x if x is not None else ""))
+
 
 RULES = {
     "L-G1A": "Gas inside a building / foundation", "L-G1B": "Confined space >= 80% LEL", "L-G1C": "Ignited, blowing or excavation damage",
@@ -79,31 +85,32 @@ def ask(prompt: str):
 def step_lines(node: str, payload: dict) -> list[str]:
     lines = []
     if node == "intake" and payload.get("report_id"):
-        lines.append(f"Loaded leak report **{payload['report_id']}** and ran the governed grading rules `leak_grade_check`")
+        lines.append(f"Loaded leak report **{esc(payload['report_id'])}** and ran the governed grading rules `leak_grade_check`")
         lines.append(f"Recalled **{len(payload.get('memories') or [])}** memories from Lakebase (district lessons and your preferences)")
     for m in payload.get("messages", []) or []:
         if isinstance(m, AIMessage) and m.tool_calls:
             for c in m.tool_calls:
-                args = ", ".join(f"{k}={json.dumps(v)[:50]}" for k, v in c["args"].items())
-                lines.append(f"`{c['name']}`({args})")
+                args = ", ".join(f"{esc(k)}={esc(json.dumps(v)[:50])}" for k, v in c["args"].items())
+                lines.append(f"`{esc(c['name'])}`({args})")
         elif isinstance(m, ToolMessage):
-            lines.append(f"`{m.name}` returned {len(str(m.content)):,} characters")
+            lines.append(f"`{esc(m.name)}` returned {len(str(m.content)):,} characters")
     if node == "decide":
         lines.append("Wrote the recommendation and saved the triage to Lakebase")
     return lines
 
 
 def render_decision(d: dict):
-    grade = d.get("grade", "")
-    st.markdown(f"""<div class="rd-decision rd-g{grade[-1:]}"><div class="label">{d.get('report_id', '')} - recommended grade - confidence {d.get('confidence', '')}</div>
-<div class="value">{grade} - {d.get('response_time', '')}</div><div class="sub">Approval needed: {d.get('required_approver', '')}</div></div>""", unsafe_allow_html=True)
+    grade = str(d.get("grade", ""))
+    level = grade[-1:] if grade[-1:] in ("1", "2", "3") else "2"
+    st.markdown(f"""<div class="rd-decision rd-g{level}"><div class="label">{esc(d.get('report_id'))} - recommended grade - confidence {esc(d.get('confidence'))}</div>
+<div class="value">{esc(grade)} - {esc(d.get('response_time'))}</div><div class="sub">Approval needed: {esc(d.get('required_approver'))}</div></div>""", unsafe_allow_html=True)
     rules = d.get("triggered_rules") or []
-    st.markdown(" ".join(f"<span class='rd-chip'>{r} - {RULES.get(r, '')}</span>" for r in rules)
+    st.markdown(" ".join(f"<span class='rd-chip'>{esc(r)} - {esc(RULES.get(r, ''))}</span>" for r in rules)
                 or "<span class='rd-chip ok'>No grading rules or priority factors triggered</span>", unsafe_allow_html=True)
     st.markdown(d.get("memo", ""))
     if d.get("memory_used"):
         st.markdown("<div class='rd-section-title'>Remembered from Lakebase</div>", unsafe_allow_html=True)
-        st.markdown("\n".join(f"- <span class='rd-mem'>{x}</span>" for x in d["memory_used"]), unsafe_allow_html=True)
+        st.markdown("\n".join(f"- <span class='rd-mem'>{esc(x)}</span>" for x in d["memory_used"]), unsafe_allow_html=True)
     with st.expander("Actions, risks and sources"):
         for title, key in [("Actions required", "actions_required"), ("Key risks", "key_risks"),
                            ("Missing or to verify", "missing_information"), ("Sources", "citations")]:
