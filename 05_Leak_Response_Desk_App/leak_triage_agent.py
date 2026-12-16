@@ -169,6 +169,7 @@ def memory_store():
         if LAKEBASE_PROJECT:
             from databricks_langchain import DatabricksStore
             from langgraph.store.postgres import PostgresStore
+            from psycopg_pool import ConnectionPool
 
             class _UserScopedStore(DatabricksStore):
                 def _with_store(self, fn, *args, **kwargs):
@@ -178,7 +179,8 @@ def memory_store():
                         return fn(store, *args, **kwargs)
 
             _store = _UserScopedStore(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA,
-                                      embedding_endpoint=EMBEDDING_ENDPOINT, embedding_dims=EMBEDDING_DIMS, embedding_fields=["note"])
+                                      embedding_endpoint=EMBEDDING_ENDPOINT, embedding_dims=EMBEDDING_DIMS, embedding_fields=["note"],
+                                      check=ConnectionPool.check_connection)   # replace connections dropped while Lakebase scaled to zero
         else:
             from langgraph.store.memory import InMemoryStore
             _store = InMemoryStore()
@@ -193,6 +195,7 @@ def checkpointer():
     if _checkpointer is None:
         if LAKEBASE_PROJECT:
             from databricks_langchain import CheckpointSaver
+            from psycopg_pool import ConnectionPool
 
             class _UserScopedCheckpointSaver(CheckpointSaver):
                 @contextmanager
@@ -201,7 +204,8 @@ def checkpointer():
                         cur.execute(_IDENTITY_SQL, _identity_params())
                         yield cur
 
-            _checkpointer = _UserScopedCheckpointSaver(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA)
+            _checkpointer = _UserScopedCheckpointSaver(project=LAKEBASE_PROJECT, branch=LAKEBASE_BRANCH, workspace_client=ws(), schema=MEMORY_SCHEMA,
+                                                       check=ConnectionPool.check_connection)
             _checkpointer.setup()
         else:
             from langgraph.checkpoint.memory import InMemorySaver

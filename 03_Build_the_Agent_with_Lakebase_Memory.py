@@ -22,6 +22,15 @@
 
 # COMMAND ----------
 
+import os
+
+# The Lakebase memory this notebook uses: the project created by 00_Setup/Create_Lakebase_Memory (0.5-1 CU, scales to zero),
+# the same one the app uses. Set before importing the agent, which reads these on import.
+LAKEBASE_PROJECT = "gas-leak-triage-memory"
+LAKEBASE_BRANCH = "production"
+MEMORY_SCHEMA = "agent_memory"                   # Postgres schema with the memory tables (created by the app on first start)
+os.environ.update(GAS_LAKEBASE_PROJECT=LAKEBASE_PROJECT, GAS_LAKEBASE_BRANCH=LAKEBASE_BRANCH, GAS_MEMORY_SCHEMA=MEMORY_SCHEMA)
+
 import mlflow
 
 NOTEBOOK_DIR = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get().rsplit("/", 1)[0]
@@ -31,6 +40,26 @@ import leak_triage_agent as A                    # the agent module: leak_triage
 USER = spark.sql("SELECT current_user()").first()[0]
 graph = A.graph()                                # compiled with the Lakebase checkpointer + store
 print(graph.get_graph().draw_mermaid())
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### The Lakebase instance behind the memory
+
+# COMMAND ----------
+
+from databricks.sdk import WorkspaceClient
+
+w = WorkspaceClient()
+branch = f"projects/{LAKEBASE_PROJECT}/branches/{LAKEBASE_BRANCH}"
+for ep in w.postgres.list_endpoints(branch):
+    s = ep.as_dict()["status"]
+    print(f"Compute {ep.name}\n  {s['autoscaling_limit_min_cu']}-{s['autoscaling_limit_max_cu']} CU, "
+          f"scale to zero after {s.get('suspend_timeout_duration')}, state {s['current_state']}\n  host {s['hosts']['host']}")
+
+with A._db() as conn:                            # a connection as you, through the agent's Lakebase client
+    for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = %s ORDER BY 1", (MEMORY_SCHEMA,)).fetchall():
+        print(f"  {MEMORY_SCHEMA}.{r['table_name']}")
 
 # COMMAND ----------
 

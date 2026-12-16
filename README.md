@@ -136,7 +136,7 @@ In the app:
 
 | File | What it is |
 |---|---|
-| `00_Setup/` | Creates the synthetic data, fills in your workspace values, seeds the memory |
+| `00_Setup/` | Creates the synthetic data and the Lakebase memory, fills in your workspace values |
 | `01_Explore_the_Network_and_Leak_Data` | The leak reports, gas mains, documents and history |
 | `02_Governed_Leak_Grading_Rules` | The grading rules as a Unity Catalog function |
 | `03_Build_the_Agent_with_Lakebase_Memory` | Run the agent, see its trace and memory, register it in Unity Catalog |
@@ -152,7 +152,8 @@ model endpoints.
 1. **Data:** `python 00_Setup/Create_Demo_Data.py --profile <profile> --warehouse <warehouse-id> --catalog <catalog>`
 2. **AI Search:** create a Delta Sync index `gas_document_chunks_index` on `gas_document_chunks` (column `chunk_text`, model `databricks-gte-large-en`).
 3. **Genie:** create a space over `districts`, `mains`, `leak_reports`, `leak_history` and `gas_incidents`.
-4. **Lakebase:** create a project `gas-leak-triage-memory` and run `CREATE EXTENSION IF NOT EXISTS vector;` in `databricks_postgres`.
+4. **Lakebase:** run the notebook `00_Setup/Create_Lakebase_Memory`. It creates the project `gas-leak-triage-memory` with a small
+   compute (**0.5 to 1 CU**, scales to zero after 5 idle minutes) and turns on `pgvector`.
 5. **Configure:** `python 00_Setup/Configure.py --catalog <catalog> --warehouse <warehouse-id> --genie-space <space-id> --out <folder>`
    writes a copy of the project with your values in place of `YOUR_CATALOG`, `YOUR_WAREHOUSE_ID` and `YOUR_GENIE_SPACE_ID`.
 6. **App:** upload that folder and create a Databricks App from `05_Leak_Response_Desk_App`. Give it the resources `sql-warehouse`,
